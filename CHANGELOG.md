@@ -1,5 +1,80 @@
 # Changelog
 
+## 1.1.0 – 2026-12-02
+
+### New
+- The direction Alt+B changes is drawn on the part while you scroll: a yellow
+  line along the sides (or segments) being counted, cyan after S.
+- Type the number of segments on the keyboard: applied as you type, Enter or
+  click confirms, Esc goes back to the count before typing. A count that
+  isn't possible keeps the last one that worked.
+- Width on a round wall selected as faces (a hole's wall, a pin's side): its
+  radius changes, the faces around follow. A hole cut by a boolean is cut
+  again at the new radius when its border can't just slide.
+- The segment count of a boolean hole is its number of sides: changing it
+  cuts the hole again with that many sides.
+
+### Fixed and improved
+
+- A hole selected as its edge loop, with a wall (through a plate): the rebuilt
+  wall could face inwards (its normals turned the wrong way).
+- A hole made smaller than the faces around it lines up its new vertices with
+  the lines of those faces when it can (4 sides in a square plate: clean quads,
+  before they were concave). Too few sides for those lines: a clear message
+  instead of "This strip is joined to the rest of the mesh", or instead of a
+  hole asked with 3 sides that kept 5.
+- Triangulate also cuts the concave quads a change leaves (at their inner
+  corner), not only the n-gons.
+- Screws with a slot or recess go under 8 sides when the part allows it (a
+  slotted cover screw: 6 and 7 sides). A count that would fold faces, or that
+  the part can't be read with again, is refused with a message.
+- Two fillets meeting at a mitre (an L, a frame corner): Alt+B now changes the
+  fillets' segments. Before it went along them and rounded the mitre off.
+- A cylinder with an extra row on part of it (T-junctions from CAD) was
+  refused at most counts ("Too many details"): the extra row is taken out.
+- Back and forth with S: the result is now the same as the redo panel's.
+  Coming back to a direction changes it again from the original (not on top of
+  its own result), a direction set back to its count is left as it was, and
+  Triangulate (T) applies to the whole result.
+- S on a cylinder's rim loop after a triangulated change was refused with a
+  message about fillets squared inward.
+- Changing the width of a fillet no longer marks seams / sharp edges on the
+  edges of the faces beside it (diagonals of a flat side cut into triangles
+  that ended up next to the marked outline).
+- UVs carried over a little faster on dense changes.
+- The direction drawn on a part of revolution made coarse (3 to 6 sides) was
+  missing.
+- The direction drawn on a bevelled box: a line on every fillet (12 at most,
+  6 before), half way along a fillet one face long (it sat in the corner).
+
+- Fillets squared inward (Round, Shape 0) on a whole bevel can be changed
+  again: count, width, shape (Keep keeps them square). Before, a new Alt+B
+  was refused because their corners have no faces left.
+- Fillets joined only by corners of four or more (a bevelled octahedron) are
+  recognised as a bevel: every fillet and corner changes together. Before,
+  they were taken for a plain grid and only a piece changed, or were refused.
+- A box chamfered on all its edges (1 segment, triangle corners) is changed
+  as a whole bevel. Before, nothing changed (a cube was taken for a part of
+  revolution) or each chamfer changed on its own. In Keep the chamfers round
+  like Blender's Bevel, and now the corners round with them (they stayed flat
+  and stood out).
+- A single fillet made very narrow (Width) can be changed again: the square
+  faces at its ends were taken for round caps ("isn't round enough to be
+  treated as a cylinder").
+- S on a line of edges cut into 3 columns: the new line stayed bent at one end
+  (snapped to a far vertex of the side), and a new Alt+B on it no longer saw a
+  line. The new lines are now straight copies of the old one.
+- A whole bevelled box selected with its flat faces is changed as a bevel: the
+  flat faces are left out and stay as they are. Before, the closed box was
+  taken for a part of revolution and became a cylinder.
+- Vertex groups, color attributes and other attributes now carry over to the
+  new vertices, faces and corners (they took the old ones' values only for
+  UVs, seams, sharp edges, weights, materials and smooth shading): new
+  vertices no longer leave their groups, new corners no longer go black.
+- When Facetor can't read a selection, the message says what to select (only
+  the curved faces of one round part, or a hole's edge loop; or that flat
+  faces were selected with it), the technical reason after it.
+
 ## 1.0.2 – 2026-11-27
 
 Fixes: more kinds of parts are handled, and cleaner results around them.

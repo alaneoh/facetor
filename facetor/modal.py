@@ -20,14 +20,17 @@
 
 """The interactive Facetor operator (Alt+B), its status bar and menu entry."""
 
+import math
+
 import bpy
 import bmesh
 import mathutils.kdtree
 from mathutils import Vector
 
+from . import overlay_direction
 from .attributes import Keeper, triangulate_ngons
-from .corners import (bevel_network, has_bevel_poles, measure_shape, network_collapse, network_rebuild,
-                      network_scale, square_in_corners)
+from .corners import (bevel_network, network_first, network_without_flats, has_bevel_poles, measure_shape, network_collapse,
+                      network_rebuild, network_scale, square_in_corners)
 from .core import (
     AXES, _face_components, apply_profile, direction_stats, edge_between, grid_profiles, profile_reduce,
     ordered,
@@ -37,7 +40,8 @@ from .grid import (
     _subgrid, collapse_tiny_edges, collapse_to_corners, execute_plan, extend_t_columns, merge_caps,
     plan_grid, resample_bands, tiny_edges,
 )
-from .holes import hole_rebuild, selected_loops, tube_loop
+from .holes import (_cutter_sides, hole_rebuild, recut_ok, selected_loops, tube_loop, wall_frame, wall_radius,
+                    wall_recut)
 from .outline import outline_arc_rebuild, outline_arcs
 from .recess import (
     RECESS_KEY,
@@ -59,7 +63,7 @@ from .revolution import (
     revolution_rings,
 )
 from .safety import _restore, guarded
-from .selection import analyse, band_core, find_round_part, gather_faces, grid_faces_of, tri_count
+from .selection import analyse, band_core, find_round_part, gather_faces, grid_faces_of, refusal, tri_count
 from .strips import (
     STRIPS_TOUCH,
     chain_only_check,
@@ -94,6 +98,7 @@ def _recess_change(op, bm, me, sel, infos):
         sides_now, rings_now = rc
         if op.swap:
             if rings_now and op.segments == rings_now:
+                overlay_direction.note(op, None, "walk", op.segments)
                 infos.append("rounded profile %d -> %d" % (rings_now, op.segments))
                 return None, True, infos
             err = revolution_clip_rebuild(bm, sel, sides_now, profile_segments=op.segments)
@@ -109,6 +114,7 @@ def _recess_change(op, bm, me, sel, infos):
             infos.append("round part with recess -> %d" % op.segments)
         bm.normal_update()
         bmesh.update_edit_mesh(me)
+        overlay_direction.note(op, None, "walk", op.segments)
         return None, True, infos
     return None
 
@@ -136,6 +142,7 @@ def _dome_change(op, bm, me, sel, infos):
             return "This dome has no rounded profile to change.", False, infos
         infos.append("rounded profile %d -> %d" % (old, op.segments))
         if op.segments == old:
+            overlay_direction.note(op, None, "walk", op.segments)
             return None, True, infos
         err = dome_cut_rebuild(bm, sel, data["sides"], profile_segments=op.segments, data=data)
     else:
@@ -145,6 +152,7 @@ def _dome_change(op, bm, me, sel, infos):
         return err, False, infos
     bm.normal_update()
     bmesh.update_edit_mesh(me)
+    overlay_direction.note(op, None, "walk", op.segments)
     return None, True, infos
 
 
@@ -328,6 +336,8 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
     first_shape: bpy.props.StringProperty(default="", options={"HIDDEN", "SKIP_SAVE"})
     first_width: bpy.props.FloatProperty(default=1.0, options={"HIDDEN", "SKIP_SAVE"})
     first_profile: bpy.props.FloatProperty(default=0.5, options={"HIDDEN", "SKIP_SAVE"})
+    # the modal ended in the other direction: the panel's profile type / width / shape are its
+    last_other: bpy.props.BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
 
     @classmethod
     def poll(cls, context):
@@ -401,6 +411,18 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                     return (None, None) if self.swap else (len(loops[0]), True)
             old_verts = None
             sel0 = [f for f in bm.faces if f.select]
+            net = network_first(sel0) if sel0 and not from_chain else None
+            if sel0 and not net and not from_chain:
+                net = (network_without_flats(sel0) or (None,))[0]
+            if net:
+                # a fillet network (whole): the fillets' count, one direction
+                return (None, None) if self.swap else (net["count"], False)
+            if sel0 and not from_chain and not self.swap:
+                # a boolean hole's wall: its number of sides
+                frame = wall_frame(sel0)
+                sides = recut_ok(sel0, frame) if frame else None
+                if sides:
+                    return sides, True
             if sel0 and (len(grid_faces_of(sel0)) != len(sel0) or tiny_edges(sel0)):
                 # CAD tiny edges / T-junctions inside the selection: counted as process() will
                 # fix them (on a copy)
@@ -527,15 +549,24 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
         other, other_was = getattr(self, "segments_other", 0), getattr(self, "other_was", -1)
         cur = (self.shape, self.width, self.profile_shape)
         first_shape = getattr(self, "first_shape", "")
-        first = (first_shape, self.first_width, self.first_profile) if first_shape else cur
+        first = (first_shape, self.first_width, self.first_profile) if first_shape else None
+        last_other = getattr(self, "last_other", False)
         order = [True, False] if getattr(self, "other_first", False) else [False, True]
         seg = self.segments
         infos = []
         ran = False
         for i, swap in enumerate(order):
-            shape = first if i == 0 else cur
+            # each direction with the profile it was changed with: the first kept one its own,
+            # the last one the panel's; a direction only passed through in Keep
+            if i == 0 and first:
+                shape = first
+            elif swap == last_other:
+                shape = cur
+            else:
+                shape = ("KEEP", 1.0, cur[2])
             # a width / profile only redoes a direction the modal went to
-            shaped = (shape[0] != "KEEP" or abs(shape[1] - 1.0) > 1e-6) and                 (not swap or getattr(self, "other_visited", False))
+            shaped = (shape[0] != "KEEP" or abs(shape[1] - 1.0) > 1e-6) and \
+                (not swap or getattr(self, "other_visited", False))
             if swap:
                 count, was = other, other_was
                 if count <= 0 or (count == was and not shaped):
@@ -557,7 +588,14 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
             infos.append(self.info)
             ran = True
         if not ran:
-            err, ok = self._run(context)
+            # nothing set: the direction the modal ended in, at its own count (it can still
+            # join CAD T-junctions or merge tiny edges)
+            if last_other and other > 0:
+                self.swap, self.segments = True, other
+            try:
+                err, ok = self._run(context)
+            finally:
+                self.swap, self.segments = False, seg
             if err:
                 self.report({"ERROR"}, err)
                 return {"CANCELLED"}
@@ -567,20 +605,70 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
             self.info = ", ".join(heads)[:110] + "\n" + infos[-1].split("\n")[-1]
         return {"FINISHED"}
 
+    def _back(self):
+        """True if the direction is set as it was (its own count, Keep, width 1)."""
+        was = getattr(self, "_was", {}).get(self.swap)
+        return (was is not None and self.segments == was and self.shape == "KEEP"
+                and abs(self.width - 1.0) < 1e-6)
+
+    def _keep_step(self, steps):
+        """What the current direction sets, kept in `steps` (or taken out when it is back as it
+        was). A direction not touched, or failing, keeps what was kept for it before."""
+        if self._touched and not self._err:
+            steps.pop(self.swap, None)
+            if not self._back():
+                steps[self.swap] = (self.segments, self.shape, self.width, self.profile_shape)
+
+    def _replay(self, context, skip):
+        """The snapshot the current direction is changed on: the original with the directions
+        kept other than `skip` applied in their order (like the redo panel). A direction that
+        doesn't apply any more is dropped."""
+        self._restore_all(context, original=True)
+        saved = (self.swap, self.segments, self.shape, self.width, self.profile_shape, self.info)
+        failed = []
+        try:
+            for d, vals in list(self._steps.items()):
+                if d == skip:
+                    continue
+                self.swap = d
+                self.segments, self.shape, self.width, self.profile_shape = vals
+                err, ok = self._run(context)
+                if err:
+                    failed.append(d)
+        finally:
+            self.swap, self.segments, self.shape, self.width, self.profile_shape, self.info = saved
+        for d in failed:
+            self._steps.pop(d, None)
+        for obj in context.objects_in_mode_unique_data:
+            if obj.name in self._snaps:
+                self._snaps[obj.name].free()
+                bm = bmesh.from_edit_mesh(obj.data)
+                self._snaps[obj.name] = bm.copy()
+                self._props[obj.name] = list(obj.data.get(RECESS_KEY, []))
+                self._active[obj.name] = bm.faces.active.index if bm.faces.active else None
+
     def _store_counts(self):
-        """Values for the redo panel: each direction's count (what was set, else what it had)."""
-        vals, was = getattr(self, "_vals", {}), getattr(self, "_was", {})
+        """Values for the redo panel: each direction's count (what was set, else what it had),
+        the order they were changed in and the profile each was changed with."""
+        was = getattr(self, "_was", {})
+        steps = dict(getattr(self, "_steps", {}))
+        if hasattr(self, "_touched"):
+            self._keep_step(steps)
+        order = list(steps)
         self.main_was = was.get(False) or -1
         self.other_was = was.get(True) or -1
-        self.segments = vals.get(False, was.get(False) or self.segments)
-        self.segments_other = vals.get(True, was.get(True) or 0)
+        self.segments = steps[False][0] if False in steps else (was.get(False) or self.segments)
+        self.segments_other = steps[True][0] if True in steps else (was.get(True) or 0)
         self.other_visited = getattr(self, "_other_visited", False)
-        first = getattr(self, "_first", None) if getattr(self, "_kept", False) else None
-        if first:
-            self.other_first = first[0]
-            self.first_shape, self.first_width, self.first_profile = first[1:]
+        if len(order) == 2:
+            self.other_first = order[0]
+            self.first_shape, self.first_width, self.first_profile = steps[order[0]][1:]
         else:
             self.other_first, self.first_shape = False, ""
+        last = order[-1] if order else self.swap
+        self.last_other = bool(last)
+        if last in steps:
+            self.shape, self.width, self.profile_shape = steps[last][1:]
         self.swap = False
 
     # ----- interactive: mouse wheel
@@ -618,7 +706,10 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
             n_other = None
         self.swap = False
         self._was = {False: n, True: n_other}
-        self._vals, self._vals_visit = {}, {}
+        # what each direction was set to, in the order they were set: {swap: (segments, shape,
+        # width, profile_shape)}. The mesh is always the original with these applied in order,
+        # then the current direction (what the redo panel does too)
+        self._steps = {}
         self._snaps, self._orig, self._active = {}, {}, {}
         self._props, self._props_orig = {}, {}
         for obj in context.objects_in_mode_unique_data:
@@ -636,10 +727,9 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
         self._fine = False
         self._typed = ""
         self._err = ""
-        self._kept = False
         self._last_ok = {}
         self._other_visited = False
-        self._first = None
+        overlay_direction.start(self, context)     # the active direction, drawn in the viewport
         self._apply(context)
         if self._err and not self._applied_once:
             self._cleanup(context)
@@ -668,50 +758,29 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
             bmesh.update_edit_mesh(obj.data)
 
     def _apply(self, context):
+        overlay_direction.clear(self)
         self._restore_all(context)
         err, ok = self._run(context)
         if err:
+            overlay_direction.clear(self)
+            self._restore_all(context)
+        elif ok and getattr(self, "_steps", None) and (not self._touched or self._back()):
+            # the other direction was changed and this one is left as it is: the snapshot stays
+            # as it is (redone at its own count, a Keep resampling would move the vertices a
+            # hair, which the redo panel doesn't do). The direction drawn is kept
             self._restore_all(context)
         self._err = err or ""
         self._applied_once = getattr(self, "_applied_once", False) or bool(ok)
-        if ok and self._touched and hasattr(self, "_vals"):
-            self._vals[self.swap] = self.segments
         if ok and not err:
             # last values that worked in this direction (confirming on an error goes back to them)
             if not hasattr(self, "_last_ok"):
                 self._last_ok = {}
             self._last_ok[self.swap] = (self.segments, self.shape, self.width, self.profile_shape,
                                         self._touched)
-        # header: only the values (like Blender's Bevel)
-        shape_txt = {"KEEP": "Keep Silhouette", "ROUND": "Round", "CUSTOM": "Custom Profile (Bevel tool's profile, straight by default)"}[self.shape]
-        what = self.info.split("\n")[0] if (self.info and not self._err) else ""
-        typed = getattr(self, "_typed", "")
-        target = _typing_target(self)
-        parts = ["Segments: %s|" % typed if typed and target == "segments" else "Segments: %d" % self.segments]
-        if what:
-            head = next((p for p in what.split(", ") if " -> " in p), what.split(",")[0])
-            first = head.split(" -> ")[0]          # e.g. "around 48", "fillet 12", "round part"
-            kind, _, old = first.rpartition(" ")
-            if old.isdigit() and kind:
-                parts.append("%s (was %s)" % (kind.capitalize(), old))
-            else:
-                parts.append(first.capitalize())
-        parts.append("Profile Type: %s" % shape_txt)
-        if self.shape != "KEEP" or getattr(self, "_mouse_width", False) or abs(self.width - 1.0) > 1e-6:
-            parts.append("Width: %s|" % typed if typed and target == "width" else "Width: %.2f" % self.width)
-        if self.shape == "ROUND":
-            parts.append("Shape: %s|" % typed if typed and target == "shape" else "Shape: %.2f" % self.profile_shape)
-        parts.append("Triangulate: %s" % ("On" if self.triangulate else "Off"))
-        txt = ", ".join(parts)
-        if self._err:
-            txt += "   —   " + self._err
-        self._header = txt
-        context.area.header_text_set(txt)
-        # status bar: the shortcuts (like Blender's Bevel)
-        ws = getattr(context, "workspace", None)
-        if ws is not None and hasattr(ws, "status_text_set"):
-            ws.status_text_set(_status_draw(self.shape, getattr(self, "_mouse_width", False)))
+        _show_header(self, context)
+
     def _cleanup(self, context):
+        overlay_direction.stop(self)
         for snap in list(self._snaps.values()) + list(getattr(self, "_orig", {}).values()):
             snap.free()
         self._snaps, self._orig = {}, {}
@@ -733,9 +802,53 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
         if t in {"PERIOD", "NUMPAD_PERIOD"} and target != "segments":
             digit = "."
         typed = getattr(self, "_typed", "")
-        if v == "PRESS" and (digit is not None or (t == "BACK_SPACE" and typed)):
-            # a value typed on the keyboard (top row or numpad, like Blender's tools): the
-            # number of segments, or the width / shape when W / P makes the mouse set them.
+        if target == "segments" and v == "PRESS":
+            # the number of segments typed on the keyboard (like Bevel's numeric input): applied
+            # as it is typed; Enter / click confirms, Esc goes back to the count before typing
+            if digit is not None or (t == "BACK_SPACE" and typed):
+                if not typed:
+                    self._typed_was = self._typed_good = (self.segments, self._touched)
+                if t == "BACK_SPACE":
+                    typed = typed[:-1]
+                elif typed or digit != "0":         # no leading zero
+                    typed = (typed + digit)[:4]
+                self._typed = typed
+                self._typed_err = ""
+                if typed:
+                    self.segments, self._touched = min(1024, int(typed)), True
+                else:
+                    self.segments, self._touched = self._typed_was
+                self._apply(context)
+                if self._err and typed:
+                    # impossible (maybe only on the way, "2" before "24"): the last count that
+                    # worked stays on the mesh, the error in the header
+                    self._typed_err = self._err
+                    self.segments, self._touched = self._typed_good
+                    self._apply(context)
+                    _show_header(self, context, self._typed_err)
+                elif not self._err:
+                    self._typed_good = (self.segments, self._touched)
+                return {"RUNNING_MODAL"}
+            if typed and t in {"RIGHTMOUSE", "ESC"}:
+                self._typed = ""
+                self.segments, self._touched = self._typed_was
+                self._apply(context)
+                return {"RUNNING_MODAL"}
+            if typed and t in {"LEFTMOUSE", "RET", "NUMPAD_ENTER", "SPACE"}:
+                self._typed = ""
+                if getattr(self, "_typed_err", ""):
+                    # the typed count isn't possible: the modal stays open
+                    _show_header(self, context, self._typed_err)
+                    return {"RUNNING_MODAL"}
+                self._store_counts()
+                self._cleanup(context)
+                return {"FINISHED"}
+            if typed and t in {"R", "T", "LEFT_SHIFT", "RIGHT_SHIFT"}:
+                pass                                # the typed count stays
+            elif t not in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE", "TIMER"}:
+                self._typed = typed = ""            # wheel, S, P, W...: the typed value is dropped
+        if target != "segments" and v == "PRESS" and (digit is not None or (t == "BACK_SPACE" and typed)):
+            # the width / shape typed on the keyboard when W / P makes the mouse set them.
             # Applied as it is typed, Enter / click confirms
             if t == "BACK_SPACE":
                 typed = typed[:-1]
@@ -747,18 +860,18 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
             except ValueError:
                 val = None
             if val is not None:
-                if target == "segments" and val >= 1:
-                    self.segments = min(1024, int(val))
-                elif target == "width":
+                if target == "width":
                     self.width = val
-                elif target == "shape":
+                else:
                     self.profile_shape = min(1.0, val)
                 self._touched = True
             self._apply(context)
             return {"RUNNING_MODAL"}
-        if t not in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE", "TIMER", "LEFT_SHIFT", "RIGHT_SHIFT"} and v == "PRESS":
+        if target != "segments" and v == "PRESS" and \
+                t not in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE", "TIMER", "LEFT_SHIFT", "RIGHT_SHIFT"}:
             self._typed = ""
         if up or down:
+            self._typed = ""
             n = self.segments
             if event.ctrl:
                 n = (n // 4 + 1) * 4 if up else max(4, ((n - 1) // 4) * 4)
@@ -779,39 +892,29 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                     n_other = None
                 self.swap = False
                 if not n_other:
-                    context.area.header_text_set(getattr(self, "_header", "") +
-                                                 "   —   This part has only one direction")
+                    _show_header(self, context, "This part has only one direction")
                     return {"RUNNING_MODAL"}
-            if self._err or not self._touched:
-                # nothing was set in this direction (or it failed): don't keep anything from it
-                self._restore_all(context)
-                self._vals = dict(self._vals_visit)
-            else:
-                # keep what was just set (e.g. the number of sides) and change the other direction on top
-                self._vals_visit = dict(self._vals)
-                if not getattr(self, "_kept", False):
-                    # the first direction kept, and the profile it was changed with
-                    self._first = (self.swap, self.shape, self.width, self.profile_shape)
-                self._kept = True
-                for obj in context.objects_in_mode_unique_data:
-                    if obj.name in self._snaps:
-                        self._snaps[obj.name].free()
-                        bm = bmesh.from_edit_mesh(obj.data)
-                        self._snaps[obj.name] = bm.copy()
-                        self._props[obj.name] = list(obj.data.get(RECESS_KEY, []))
-                        self._active[obj.name] = bm.faces.active.index if bm.faces.active else None
-            self.swap = not self.swap
-            # profile type, width and shape belong to the direction they were set in (the first
-            # one is kept in the snapshot): the other direction starts in Keep
-            self.shape, self.width = "KEEP", 1.0
-            self.profile_shape = 0.5 if self.swap else getattr(self, "_shape_found", 0.5)
-            self._mouse_width = self._mouse_profile = False
-            if self.swap:
+            # what this direction is set to is kept (or dropped when it is back as it was); the
+            # mesh is rebuilt from the original with the other direction's change, and this one
+            # starts again from what was set in it before (else Keep and the count it has)
+            self._keep_step(self._steps)
+            new = not self.swap
+            self._replay(context, new)
+            self.swap = new
+            if new:
                 self._other_visited = True
-            self._touched = False
-            n, _ = self._current_count(context)
-            if n:
-                self.segments = n
+            self._mouse_width = self._mouse_profile = False
+            step = self._steps.get(new)
+            if step:
+                self.segments, self.shape, self.width, self.profile_shape = step
+                self._touched = True
+            else:
+                self.shape, self.width = "KEEP", 1.0
+                self.profile_shape = 0.5 if new else getattr(self, "_shape_found", 0.5)
+                self._touched = False
+                n, _ = self._current_count(context)
+                if n:
+                    self.segments = n
             self._apply(context)
             return {"RUNNING_MODAL"}
         if t == "P" and v == "PRESS":
@@ -838,6 +941,9 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
         if t == "T" and v == "PRESS":
             self.triangulate = not self.triangulate
             self._touched = True
+            if self._steps:
+                # for the whole result: the other direction's change is redone with it too
+                self._replay(context, self.swap)
             self._apply(context)
             return {"RUNNING_MODAL"}
         if t == "R" and v == "PRESS":
@@ -851,8 +957,8 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
             self._apply(context)
             return {"RUNNING_MODAL"}
         if t == "MOUSEMOVE":
-            if getattr(self, "_typed", ""):
-                return {"RUNNING_MODAL"}           # a typed value wins over the mouse
+            if getattr(self, "_typed", "") and _typing_target(self) != "segments":
+                return {"RUNNING_MODAL"}           # a typed width / shape wins over the mouse
             if self.shape != "KEEP" or getattr(self, "_mouse_width", False):
                 # Shift held: ten times finer (like Blender's tools), from where the value is
                 # when it's pressed or released (no jump)
@@ -884,10 +990,10 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                     self._cleanup(context)
                     return {"FINISHED"}
             if self._err:
-                if getattr(self, "_kept", False):
-                    # this direction failed, but what was set before S is kept
+                if any(d != self.swap for d in self._steps):
+                    # this direction failed, but what was set in the other one is kept
+                    self._steps.pop(self.swap, None)
                     self._restore_all(context)
-                    self._vals = dict(self._vals_visit)
                     self.report({"WARNING"}, self._err + " (only the first direction was changed)")
                     self._store_counts()
                     self._cleanup(context)
@@ -931,6 +1037,125 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
             keeper.free()
             bmesh.update_edit_mesh(obj.data)
 
+    def _note_wall(self, obj):
+        """The active direction on a round wall (the selected faces): a ring of its sides around
+        the axis, or after S a line along it, where the wall goes most of the way around."""
+        if getattr(self, "_dir_overlay", None) is None:
+            return
+        bm = bmesh.from_edit_mesh(obj.data)
+        sel = [f for f in bm.faces if f.select]
+        # 2.05: a hole recut with 3 or 4 sides (corners up to twice the facets' distance from
+        # the axis) keeps its guide; the modes only take prisms of 5+ sides
+        frame = wall_frame(sel, spread=2.05) if sel else None
+        if frame is None:
+            return
+        axis, c, r, u, w = frame
+        cut = _cutter_sides(sel, frame)
+        n, a0 = (cut[0], cut[1] + math.pi / cut[0]) if cut else (32, 0.0)
+        out = 1.0 if sel[0].normal.dot(sel[0].calc_center_median() - c) > 0 else -1.0
+
+        def radial(a):
+            return u * math.cos(a) + w * math.sin(a)
+        spans = [(min((v.co - c).dot(axis) for v in f.verts), max((v.co - c).dot(axis) for v in f.verts))
+                 for f in sel]
+        lo, hi = min(a for a, _ in spans), max(b for _, b in spans)
+        if self.swap:
+            d = radial(a0 + math.pi / n)
+            p = c + d * r * math.cos(math.pi / n)
+            line = ([p + axis * lo, p + axis * hi], [d * out, d * out], False)
+        else:
+            # a height where most of the wall's faces are (not across a window cut in it); among
+            # those, the one nearest the view: a hole through both sides of a tube has one at each
+            # side, and the count of faces put the line on the far one for some counts
+            cand = sorted((a + b) / 2 for a, b in spans)
+            cover = {x: sum(1 for a, b in spans if a <= x <= b) for x in cand}
+            best = max(cover.values())
+            good = [x for x in cand if cover[x] >= 0.75 * best]
+            view = getattr(bpy.context, "region_data", None)
+            if view is not None and hasattr(view, "view_matrix"):
+                vm = view.view_matrix @ obj.matrix_world
+                h = max(good, key=lambda x: ((vm @ (c + axis * x)).z, cover[x]))
+            else:
+                h = max(cand, key=lambda x: (cover[x], -abs(x - cand[len(cand) // 2])))
+            pts = [c + axis * h + radial(a0 + k * 2 * math.pi / n) * r for k in range(n)]
+            line = (pts, [radial(a0 + k * 2 * math.pi / n) * out for k in range(n)], True)
+        overlay_direction.note(self, obj, "wall", [line])
+
+    def _wall_change(self, context, obj, bm, comps, frames, infos):
+        me = obj.data
+        w = getattr(self, "width", 1.0)
+        # the wall's own count: from the modal's start, the redo panel's, or counted now (on the
+        # mesh as it is before the change)
+        own = getattr(self, "_was", {}).get(self.swap)
+        if own is None:
+            was = getattr(self, "other_was" if self.swap else "main_was", -1)
+            own = was if was is not None and was > 0 else None
+        if own is None:
+            self._in_wall = True
+            try:
+                own = self._current_count(context)[0]
+            finally:
+                self._in_wall = False
+            bm = bmesh.from_edit_mesh(me)
+        # a boolean hole: its count is its number of sides, changed by cutting it again
+        sides = recut_ok(comps[0], frames[0]) if len(comps) == 1 and not self.swap else None
+        if sides and self.segments != own and self.segments >= 3:
+            snap = bm.copy()
+            err = wall_recut(bm, comps[0], frames[0], w, sides=self.segments)
+            if err is None:
+                snap.free()
+                bm.normal_update()
+                bmesh.update_edit_mesh(me)
+                infos.append("hole %d -> %d sides" % (sides, self.segments))
+                if abs(w - 1.0) > 1e-6:
+                    infos.append("radius x%.2f" % w)
+                self._note_wall(obj)
+                return None, True, infos
+            _restore(bm, snap)
+            snap.free()
+            bmesh.update_edit_mesh(me)
+            bm = bmesh.from_edit_mesh(me)
+            comps = [[f for f in bm.faces if f.select]]
+            frames = [wall_frame(comps[0])]
+            if frames[0] is None:
+                return err, False, infos
+        if abs(w - 1.0) > 1e-6:
+            snap = bm.copy()
+            for comp, frame in zip(comps, frames):
+                err = wall_radius(bm, comp, frame, w, recut=len(comps) == 1)
+                if err:
+                    _restore(bm, snap)
+                    snap.free()
+                    return err, False, infos
+            snap.free()
+            bm.normal_update()
+            bmesh.update_edit_mesh(me)
+            infos.append("radius x%.2f" % w)
+        if self.segments == own and (infos or sides):
+            # its own count (a new radius, or a boolean hole whose count is its sides): the wall is
+            # left as it is (a grid redone at the same count can still move a boolean cut's n-gons)
+            self._note_wall(obj)
+            return None, True, infos or ["wall kept"]
+        snap = bm.copy()
+        self._in_wall = True
+        self.width = 1.0
+        try:
+            err, ok, more = self._process(context, obj)
+        finally:
+            self._in_wall = False
+            self.width = w
+        if err and self.segments == own:
+            # the modes can't redo this wall at its own count (a boolean cut held on every side):
+            # nothing to change, which is fine
+            bm = bmesh.from_edit_mesh(me)
+            _restore(bm, snap)
+            snap.free()
+            bmesh.update_edit_mesh(me)
+            self._note_wall(obj)
+            return None, True, ["wall kept"]
+        snap.free()
+        return err, ok, infos + more
+
     def _process(self, context, obj):
         me = obj.data
         bm = bmesh.from_edit_mesh(me)
@@ -960,6 +1185,8 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                     infos.append("arc merged (width 0)" if getattr(self, "width", 1.0) < 1e-4 else "arc %d -> %d" % (m, self.segments))
                 bm.normal_update()
                 bmesh.update_edit_mesh(me)
+                if getattr(self, "width", 1.0) >= 1e-4:
+                    overlay_direction.note(self, obj, "chain")
                 return None, True, infos
 
         # 0) an open chain of edges along a curve: work on the strips that run along it
@@ -993,6 +1220,10 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                 bm.select_history.clear()
                 bmesh.update_edit_mesh(me)
                 infos.append("columns 2 -> %d" % self.segments if self.swap else "line %d -> %d" % (m, self.segments))
+                if not self.swap:
+                    overlay_direction.note(self, obj, "chain")
+                elif cinfo.get("rail"):
+                    overlay_direction.note(self, obj, "chains", [(cinfo["rail"], False)])
                 return None, True, infos
             if region:
                 chain_verts = {v for e in bm.edges if e.select for v in e.verts}
@@ -1028,7 +1259,21 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                 _reselect_hole_loops(bm, centres)
                 bm.normal_update()
                 bmesh.update_edit_mesh(me)
+                overlay_direction.note(self, obj, "loop")
                 return None, True, infos
+
+        # a cylinder's wall (hole, pin) as faces: the width is its radius, changed first; then the
+        # count with width 1, by the modes below. If they can't change this wall and the count is
+        # its own, the new radius alone is kept (boolean holes: n-gons held on every side)
+        if sel and chain_verts is None and not getattr(self, "_in_wall", False):
+            frame = wall_frame(sel)
+            if frame is not None:
+                comps, frames = [sel], [frame]
+            else:
+                comps = _face_components(sel)
+                frames = [wall_frame(comp) for comp in comps]
+            if all(frames):
+                return self._wall_change(context, obj, bm, comps, frames, infos)
 
         # CAD vertices a hair's breadth apart (tiny edges) merged, then T-junctions inside the
         # selection (lines of faces ending in the middle of a face) carried on to the border or
@@ -1062,12 +1307,26 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
         closed_verts = {v for g, _ in grids if any(g.cyclic) for v in g.V.values()}
         clean = bool(grids) and not errors and all(
             all(v in closed_verts for v in f.verts) for f in set(sel) - set(grid_faces_of(sel)))
+        # a whole fillet network goes before the revolution / grid modes (network_first)
+        net_first = network_first(sel) if sel else None
+        if sel and not net_first and not chain_verts:
+            # a whole bevelled box with its flat faces: the flats are left out, they stay as
+            # they are (a closed box was a part of revolution otherwise)
+            res = network_without_flats(sel)
+            if res:
+                net_first, flats = res
+                for f in flats:
+                    f.select = False
+                sel = [f for f in sel if f.select]
+                grids, errors = analyse(bm, self.swap)
+                infos.append("flat faces kept")
+        net_sel = list(sel) if sel else None
 
         # 2) part of revolution made of pieces with different side counts (MoI): one count for all
         # (in the modal, a detection that failed once for this selection isn't run again: the
         # mesh is back to its original state before every change)
         not_modes = getattr(self, "_not_modes", None)
-        if sel and not clean:
+        if sel and not clean and not net_first:
             bm.faces.index_update()
             skip = set()
             if not_modes is not None:
@@ -1089,6 +1348,7 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                     infos.append("rounded profile %s -> %d" % (old_p, self.segments))
                     bm.normal_update()
                     bmesh.update_edit_mesh(me)
+                    overlay_direction.note(self, obj, "revolution", res[:2])
                     return None, True, infos
                 err = revolution_rebuild(bm, sel, self.segments, width=getattr(self, "width", 1.0))
                 if err:
@@ -1096,6 +1356,7 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                 infos.append("part of revolution -> %d" % self.segments)
                 bm.normal_update()
                 bmesh.update_edit_mesh(me)
+                overlay_direction.note(self, obj, "revolution", res[:2])
                 return None, True, infos
             # same, but cut by a detail (slot, recess): the detail is kept as it is
             if "recess" not in skip:
@@ -1124,6 +1385,7 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                 infos.append("rounded profile %s -> %d" % (old_p, self.segments))
                 bm.normal_update()
                 bmesh.update_edit_mesh(me)
+                overlay_direction.note(self, obj, "walk", self.segments)
                 return None, True, infos
             if not cerr and len(cdata["order"]) >= 2:
                 err = revolution_cut_rebuild(bm, sel, self.segments)
@@ -1131,6 +1393,7 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                     infos.append("round part with recess -> %d" % self.segments)
                     bm.normal_update()
                     bmesh.update_edit_mesh(me)
+                    overlay_direction.note(self, obj, "walk", self.segments)
                     return None, True, infos
 
         if sel:
@@ -1146,7 +1409,7 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
             infos.append("%d n-gon%s kept" % (len(kept), "s" if len(kept) > 1 else ""))
         # started from an edge chain: the faces along it are the part (a cap they touch isn't a
         # "round part" reference)
-        ref = None if (kept or chain_verts) else find_round_part(bm, grids)
+        ref = None if (kept or chain_verts or net_first) else find_round_part(bm, grids)
 
         # 2b) round part with details (slotted screw head...)
         if ref is not None:
@@ -1159,14 +1422,16 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                 return perr, False, infos
             apply_profile(bm, data)
             bmesh.update_edit_mesh(me)
+            overlay_direction.note(self, obj, "circle", data)
             infos.append("round part -> %d" % self.segments)
             return None, True, infos
 
         # 2c) fillets joined by corners where three of them meet (a box bevelled on all its edges)
-        if sel and (errors or not grids):
-            net, nerr = bevel_network(sel)
+        if sel and (errors or not grids or net_first):
+            # (found before for this same selection: not searched again)
+            net, nerr = (net_first, None) if net_first and sel == net_sel else bevel_network(sel)
             if nerr:
-                return nerr, False, infos
+                return refusal(sel, nerr), False, infos
             if net:
                 if self.swap:
                     return "This part has only one direction.", False, infos
@@ -1183,7 +1448,7 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                         # the width first, the same for the whole network (the corners join
                         # several fillets), then the segments
                         w = getattr(self, "width", 1.0)
-                        res["err"] = network_scale(net, w) if abs(w - 1.0) > 1e-6 else None
+                        res["err"] = network_scale(net, w, bm) if abs(w - 1.0) > 1e-6 else None
                         if res["err"] is None:
                             self.width = 1.0
                             try:
@@ -1233,13 +1498,14 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                 infos.append("%d corner%s" % (len(net["corners"]), "s" if len(net["corners"]) > 1 else ""))
                 bm.normal_update()
                 bmesh.update_edit_mesh(me)
+                overlay_direction.note(self, obj, "grid", (net.get("plans") or [])[:overlay_direction.MAX_LINES])
                 return None, True, infos
 
-        # fillets already squared inward (shape 0) on a network: steps welded at the corners, no
-        # corner faces; the strip modes would fold them
+        # fillets squared inward (shape 0) whose welded corners couldn't be read as a network
+        # (bevel_network takes the usual ones); the strip modes would fold them
         if sel and square_in_corners(sel):
-            return ("These fillets have a square inward profile (Shape 0) and no corners left: "
-                    "they can't be changed again (undo to go back)."), False, infos
+            return ("These fillets have a square inward profile (Shape 0) and their corners can't "
+                    "be read: select every fillet around the corners (undo to go back)."), False, infos
 
         # 3) messy strip (n-gons / T-junctions from CAD): rebuilt from its two ends (n-gons that
         # are quads with T-junctions on the border go to the grid mode when it can change them)
@@ -1255,15 +1521,17 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                     strip_err = err
                     break
             else:
+                trace = []
                 for comp in _face_components(sel):
                     if not all(f.is_valid for f in comp):
                         # rebuilding a previous piece changed this one (pieces touching at a corner)
                         return STRIPS_TOUCH, False, infos
-                    err = strip_rebuild(bm, comp, self.segments, width=getattr(self, "width", 1.0))
+                    err = strip_rebuild(bm, comp, self.segments, width=getattr(self, "width", 1.0), trace=trace)
                     if err:
                         return err, False, infos
                     infos.append("strip -> %d" % self.segments)
                 bmesh.update_edit_mesh(me)
+                overlay_direction.note(self, obj, "chains", trace)
                 return None, True, infos
 
             if stacked:
@@ -1271,11 +1539,13 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                 if werr:
                     return werr, False, infos
                 old = sorted({info.get("count", len(info["A"]) - 1) for _, info in stacked})
-                err = stacked_rebuild(bm, stacked, self.segments)
+                trace = []
+                err = stacked_rebuild(bm, stacked, self.segments, trace=trace)
                 if err:
                     return err, False, infos
                 infos.append("strips %s -> %d" % ("/".join(map(str, old)), self.segments))
                 bmesh.update_edit_mesh(me)
+                overlay_direction.note(self, obj, "chains", trace)
                 return None, True, infos
 
         # 3b) band whose ends are messy CAD corners: rebuild the clean part, keep the corners
@@ -1295,12 +1565,13 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
                 if not perr:
                     apply_profile(bm, data)
                     bmesh.update_edit_mesh(me)
+                    overlay_direction.note(self, obj, "circle", data)
                     infos.append("round part -> %d" % self.segments)
                     return None, True, infos
                 if has_bevel_poles(sel):
                     return ("Corners where three fillets meet: select every fillet around them (the "
                             "whole bevel), they change together."), False, infos
-                return (errors[0] if errors else (strip_err or perr)), False, infos
+                return refusal(sel, errors[0] if errors else (strip_err or perr)), False, infos
             return None, False, infos
 
         # 4) clean quad grids (cylinders, tubes, bevels, fillets)
@@ -1397,6 +1668,7 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
         if not ok:
             why = next((p["error"] for p in plans if p.get("error")), None)
             return why or "This part is joined to the rest of the mesh in a way that can't be changed safely.", False, infos
+        overlay_direction.note(self, obj, "grid", plans)
         for f in untouched:
             if f.is_valid:
                 f.select = True
@@ -1469,6 +1741,38 @@ def _typing_target(op):
     if getattr(op, "_mouse_width", False):
         return "width"
     return "segments"
+
+
+def _show_header(op, context, extra=""):
+    """Header: only the values (like Blender's Bevel); status bar: the shortcuts."""
+    shape_txt = {"KEEP": "Keep Silhouette", "ROUND": "Round", "CUSTOM": "Custom Profile (Bevel tool's profile, straight by default)"}[op.shape]
+    err = getattr(op, "_err", "")
+    what = op.info.split("\n")[0] if (op.info and not err) else ""
+    typed = getattr(op, "_typed", "")
+    target = _typing_target(op)
+    parts = ["Segments: %s|" % typed if typed and target == "segments" else "Segments: %d" % op.segments]
+    if what:
+        head = next((p for p in what.split(", ") if " -> " in p), what.split(",")[0])
+        first = head.split(" -> ")[0]          # e.g. "around 48", "fillet 12", "round part"
+        kind, _, old = first.rpartition(" ")
+        if old.isdigit() and kind:
+            parts.append("%s (was %s)" % (kind.capitalize(), old))
+        else:
+            parts.append(first.capitalize())
+    parts.append("Profile Type: %s" % shape_txt)
+    if op.shape != "KEEP" or getattr(op, "_mouse_width", False) or abs(op.width - 1.0) > 1e-6:
+        parts.append("Width: %s|" % typed if typed and target == "width" else "Width: %.2f" % op.width)
+    if op.shape == "ROUND":
+        parts.append("Shape: %s|" % typed if typed and target == "shape" else "Shape: %.2f" % op.profile_shape)
+    parts.append("Triangulate: %s" % ("On" if op.triangulate else "Off"))
+    txt = ", ".join(parts)
+    if err or extra:
+        txt += "   —   " + (err or extra)
+    op._header = txt
+    context.area.header_text_set(txt)
+    ws = getattr(context, "workspace", None)
+    if ws is not None and hasattr(ws, "status_text_set"):
+        ws.status_text_set(_status_draw(op.shape, getattr(op, "_mouse_width", False)))
 
 
 _ICONS = None

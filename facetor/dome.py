@@ -24,6 +24,7 @@ pieces on each side are rebuilt as one turned grid, the cut edge stays exactly a
 import math
 import bmesh
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 from .core import TAU, _face_components, ordered
 from .grid import _resize_chain
@@ -488,7 +489,6 @@ def dome_cut_rebuild(bm, faces, count, profile_segments=None, data=None):
         plans.append((p, prow))
 
     # ----- orientation and look of the old faces
-    from mathutils.bvhtree import BVHTree
     vmap, coords, polys = {}, [], []
     for f in faces:
         poly = []

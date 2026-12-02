@@ -77,6 +77,30 @@ def ordered(items):
     return sorted(items, key=elem_key)
 
 
+def flat_regions(S):
+    """Connected sets of coplanar faces of S (normals within ~1 degree, same plane), with their
+    areas."""
+    seen, regions = set(), []
+    for f0 in ordered(S):
+        if f0 in seen:
+            continue
+        n0, p0 = f0.normal, f0.verts[0].co
+        size = max(e.calc_length() for e in f0.edges)
+        reg, todo = [f0], [f0]
+        seen.add(f0)
+        while todo:
+            f = todo.pop()
+            for e in f.edges:
+                for g in e.link_faces:
+                    if g in S and g not in seen and g.normal.dot(n0) > 0.9998 and \
+                            all(abs((v.co - p0).dot(n0)) < 1e-4 * size for v in g.verts):
+                        seen.add(g)
+                        reg.append(g)
+                        todo.append(g)
+        regions.append((sum(f.calc_area() for f in reg), reg))
+    return regions
+
+
 def edge_between(a, b):
     for e in a.link_edges:
         if e.other_vert(a) is b:
@@ -334,12 +358,32 @@ def side_tangency(g, d):
     return sum(angs) / len(angs) if angs else math.pi / 2
 
 
+def _kinked(g, d):
+    """True if the profiles of direction d turn sharply at one joint (> 60 degrees: the mitre
+    where two fillets meet, not an arc, whose segments turn far less each)."""
+    if g.cyclic[d]:
+        return False
+    for p in grid_profiles(g, d):
+        vecs = [b.co - a.co for a, b in zip(p, p[1:]) if (b.co - a.co).length > 1e-12]
+        if any(x.angle(y) > math.radians(60) for x, y in zip(vecs, vecs[1:])):
+            return True
+    return False
+
+
 def auto_direction(g):
     s0, t0, l0 = direction_stats(g, 0)
     s1, t1, l1 = direction_stats(g, 1)
     S, T, Lg = (s0, s1), (t0, t1), (l0, l1)
     c0, c1 = g.cyclic
     small = math.radians(3)
+    if not c0 and not c1:
+        # fillets meeting at a mitre (an L or a frame corner): the fillets' segments, not the
+        # sharp turn along them (Keep would round the mitre off)
+        kink = (_kinked(g, 0), _kinked(g, 1))
+        if kink[0] != kink[1]:
+            d = 0 if kink[1] else 1
+            if T[d] >= small:
+                return d
     if c0 != c1:
         cyc = 0 if c0 else 1
         opn = 1 - cyc
@@ -707,7 +751,6 @@ def order_preserving_match(cols, targets):
     a, b = len(cols), len(targets)
     INF = float("inf")
     # dp[i][j] = best cost using first i cols and first j targets, with min(a,b) matches overall
-    need = min(a, b)
     dp = [[INF] * (b + 1) for _ in range(a + 1)]
     cnt = [[0] * (b + 1) for _ in range(a + 1)]
     for i in range(a + 1):
@@ -742,7 +785,7 @@ def profile_reduce(bm, faces, n, prefer_axes):
     if m < 5:
         return "No round face found in the selection.", None
     if n < 3:
-        return "Need at least 3 sides.", None
+        return "Needs at least 3 sides.", None
     axis = ref_face.normal.copy()
     c = sum((v.co for v in ref_face.verts), Vector()) / m
     c_ref = c.copy()
@@ -1005,7 +1048,6 @@ def hole_points(frame, pts, count, base=None):
     """Regular points around the frame's cylinder, at the depth of the outline `pts`.
     The list starts near pts[0] and turns the same way as pts. Returns (points, base)."""
     axis, c, r, u, w = frame
-    cen = sum(pts, Vector()) / len(pts)
     ang = [math.atan2((p - c).dot(w), (p - c).dot(u)) for p in pts]
     hgt = [(p - c).dot(axis) for p in pts]
     m = len(pts)
@@ -1033,6 +1075,29 @@ def hole_points(frame, pts, count, base=None):
         h = h0 + (h1 - h0) * f
         out.append(c + axis * h + r * (math.cos(t) * u + math.sin(t) * w))
     return out, base
+
+
+def anchored_base(frame, pts, anchors, count):
+    """A start angle for hole_points that puts new points on the outline's anchors (the points
+    where lines of the faces around end: a square plate's corner lines), so the faces around stay
+    convex (a 4-side hole turned 45 degrees from them made concave quads). None: no better than
+    hole_points' own."""
+    # a few lines only (a dense grid around the hole ends a line at almost every vertex: no
+    # direction stands out there)
+    if not anchors or count < 3 or len(anchors) > min(count, len(pts) // 2):
+        return None
+    _, c, _, u, w = frame
+
+    def angle(p):
+        return math.atan2((p - c).dot(w), (p - c).dot(u))
+    step = TAU / count
+    an = [angle(p) for p in anchors]
+
+    def cost(base):
+        return sum(min(abs((a - base) % step), step - abs((a - base) % step)) for a in an)
+    _, own = hole_points(frame, pts, count)
+    best = min(an, key=cost)
+    return best if cost(best) < cost(own) - 1e-6 * step else None
 
 
 # ---------------------------------------------------------------------------
@@ -1124,3 +1189,41 @@ def _face_components(faces):
                         stack.append(g)
         comps.append(comp)
     return comps
+
+
+def orient_new_faces(bm, new_faces, samples):
+    """Turn the faces just built the way the mesh around them goes: winding against the faces
+    they share an edge with (the reliable test), else each face against the nearest old face
+    in `samples` ([(centre, normal)] of the faces they replace). A closed ring's normals add
+    up to nothing, so a sum of normals can't tell which way a hole's wall faces."""
+    if not new_faces:
+        return
+    new = set(new_faces)
+    agree = disagree = 0
+    for f in new_faces:
+        for lp in f.loops:
+            e = lp.edge
+            if len(e.link_faces) != 2:
+                continue
+            other = next(x for x in e.link_loops if x.face is not f)
+            if other.face in new:
+                continue
+            # consistent neighbours run their shared edge in opposite directions
+            if other.vert is lp.vert:
+                disagree += 1
+            else:
+                agree += 1
+    if agree or disagree:
+        if disagree > agree:
+            bmesh.ops.reverse_faces(bm, faces=list(new_faces))
+        return
+    if not samples:
+        return
+    bm.normal_update()
+    vote = 0.0
+    for f in new_faces:
+        c = f.calc_center_median()
+        _, n = min(samples, key=lambda s: (s[0] - c).length_squared)
+        vote += f.normal.dot(n) * f.calc_area()
+    if vote < 0:
+        bmesh.ops.reverse_faces(bm, faces=list(new_faces))

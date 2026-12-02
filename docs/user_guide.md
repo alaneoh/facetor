@@ -1,4 +1,4 @@
-# Facetor – User guide (version 1.0.2)
+# Facetor – User guide (version 1.1.0)
 
 Blender add-on that changes the number of segments of a round shape while
 keeping its silhouette: sides of a cylinder or a hole, segments of a bevel
@@ -12,7 +12,7 @@ Edit > Preferences > Get Extensions, search for **Facetor**, click Install.
 
 **From a file:**
 1. Edit > Preferences > Get Extensions > arrow at the top right > Install from Disk.
-2. Pick `facetor-1.0.2.zip`. You can also drag the .zip into Blender.
+2. Pick `facetor-1.1.0.zip`. You can also drag the .zip into Blender.
 
 If an older version is installed, remove it and restart Blender first,
 otherwise both fight over Alt+B.
@@ -65,6 +65,17 @@ chamfer's face, or one or both of its end edges.
 default it is a straight line, so the rounded part becomes flat (this is
 expected). To change it: Bevel tool > Profile Type Custom.
 
+**What is being changed.** While Alt+B runs, a line is drawn on the part along
+the direction you change, with a mark on each segment: yellow for the first
+direction, cyan after S. The header shows the values (segments, the part's
+count before the change, profile type, width, shape).
+
+**Going back and forth with S.** Each direction keeps what you set in it
+(count, profile type, width, shape): come back to it with S and you find its
+values again. The result is always the original part changed in the order you
+set the directions, the same as the redo panel gives. A direction set back to
+its own count is left as it was. Triangulate (T) applies to the whole result.
+
 4. After confirming, the Adjust Last Operation panel (bottom left) still lets
    you tweak the values.
 
@@ -105,6 +116,12 @@ expected). To change it: Bevel tool > Profile Type Custom.
   into n-gons so the hole can lose sides; press T to get triangles back.
   Width changes the hole's radius (the wall follows); it can't reach the
   edges around the hole.
+- Width on a round wall selected as faces (a hole's wall, a pin's side, a
+  boolean hole through a tube): the radius changes, the faces around follow.
+  When the border can't just slide on the faces around it (a boolean cut
+  across faceted faces), the hole is closed and cut again at the new radius,
+  with the same number of sides. On a boolean hole the segment count is its
+  number of sides: changing it cuts the hole again with that many sides.
 - Domes cut by geometry you don't select (a dish crossed by a raised bar,
   a dish whose rim is cut by a step): select the dome's faces (a bar
   standing on the dish may be selected with it: it is kept as it is). They
@@ -113,13 +130,18 @@ expected). To change it: Bevel tool > Profile Type Custom.
   Under 8 sides the two halves share the count (an odd count gives one more
   segment to one half).
 - A box bevelled on all its edges (corners where three fillets meet, made by
-  Blender's Bevel): select every fillet. They all change, and each corner is
-  rebuilt the same way as Bevel does it, on the corner's sphere (or on the
-  surface of the chosen shape). Width works too (0 gives the sharp box back).
-  Shape 0 makes square steps, like Bevel: the corners disappear and the part
-  can't be changed again afterwards (undo to go back). Corners where 4, 5 or more fillets meet
-  work the same way, and so do fillets with different segment counts: they
-  all get the new count.
+  Blender's Bevel): select every fillet, or the whole box (its flat faces are
+  left as they are). They all change, and each corner is rebuilt the same way
+  as Bevel does it, on the corner's sphere (or on the surface of the chosen
+  shape). Width works too (0 gives the sharp box back). Shape 0 makes square
+  steps, like Bevel, and can be changed again afterwards. Corners where 4, 5 or
+  more fillets meet work the same way (even with no 3-way corner, like an
+  octahedron), and so do fillets with different segment counts: they all get
+  the new count.
+- A box chamfered on all its edges (1 segment, triangle corners): it changes
+  as one bevel, the chamfers and their corners round like Bevel.
+- Two fillets meeting at a mitre (an L, a frame corner): Alt+B changes the
+  fillets' segments; S goes along them.
 - A whole torus, both directions (also from an edge loop around it).
 - Fillets around a rounded box (a button): one edge chain across a straight
   side, the whole fillet, or one corner (S: the fillet segments). A last
@@ -135,8 +157,10 @@ expected). To change it: Bevel tool > Profile Type Custom.
 
 - Same number of segments on several parts: select them all, click the
   reference part last, then Alt+B.
-- UVs, seams, sharp edges, bevel weights and creases are carried over to the
-  new geometry. The UVs of new faces are interpolated from the old ones: a
+- UVs, seams, sharp edges, bevel weights, creases, vertex groups, color
+  attributes and other attributes are carried over to the new geometry
+  (edges that were already there keep their own marks). The UVs of new faces
+  are interpolated from the old ones: a
   quick check (and a re-unwrap if needed) is still a good idea on parts that
   change a lot.
 - Select the whole strip, otherwise the neighbouring faces become n-gons.
@@ -148,13 +172,16 @@ expected). To change it: Bevel tool > Profile Type Custom.
   the same shortcut, or an older version of Facetor is still installed. Keep
   a single version, disable the other add-on (or change the shortcut in
   Preferences > Keymap), then restart Blender. Ctrl+F > Facetor always works.
-- **An error message shows:** nothing was changed. Try another number of
-  segments, or do that area by hand.
-- **"use N segments or more":** the edge of the selection is attached to
-  other faces (triangle fans) in too many places to go lower.
+- **An error message shows:** nothing was changed. The message says what to
+  select when the selection can't be read (often: flat faces selected with
+  the curved ones). Otherwise try another number of segments, or do that area
+  by hand.
+- **"use N segments or more" / "N lines ... end on this hole's rim":** the
+  edge of the selection is held by other faces in too many places to go lower.
+- **A hole of 5 or 6 sides among 4 faces** leaves one concave quad (the
+  sides can't share the 4 faces evenly); press T to triangulate it.
 - **Not handled yet:** threads; corners from CAD exports (made of triangles)
-  are kept as they are; a network whose corners all join exactly four
-  fillets (no three-way or five-way corner) isn't recognised as one.
+  are kept as they are.
 - **"The width can't change on ...":** that mode keeps its shape (recesses,
   domes cut by a bar, round parts with details...): set Width back to 1.
 

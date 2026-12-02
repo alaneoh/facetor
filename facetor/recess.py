@@ -24,6 +24,7 @@ import math
 import bmesh
 import numpy as np
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 from .core import TAU, edge_between, keep_open, ordered
 from .revolution import profile_runs, revolution_cut_count, revolution_cut_rings
@@ -601,9 +602,59 @@ def _wall_groups(S):
     return groups
 
 
+def _folds(bm):
+    """Faces wound against a neighbour (both run the shared edge the same way) or folded back
+    onto it (normals opposite), with the n-gons triangulated (Triangulate must work too)."""
+    bm = bm.copy()
+    ngons = [f for f in bm.faces if len(f.verts) > 4]
+    if ngons:
+        bmesh.ops.triangulate(bm, faces=ngons, quad_method="BEAUTY", ngon_method="BEAUTY")
+    bm.normal_update()
+    n = 0
+    for e in bm.edges:
+        if len(e.link_faces) != 2:
+            continue
+        f, g = e.link_faces
+        a, b = e.verts
+
+        def runs(face):
+            for loop in face.loops:
+                if loop.vert is a:
+                    return loop.link_loop_next.vert is b
+            return False
+        if runs(f) == runs(g) or f.normal.dot(g.normal) < -0.7:
+            n += 1
+    bm.free()
+    return n
+
+
 def revolution_clip_rebuild(bm, faces, count, profile_segments=None):
-    """Rebuild a part of revolution with a recess. Flat walls made of several faces are joined
-    into one face first (undone if the rebuild fails)."""
+    """Rebuild a part of revolution with a recess. Under 8 sides the polygon's corners can run
+    into the recess: a count that folds or flips faces is refused (the next one may work)."""
+    if count >= 8:
+        return _revolution_clip_walls(bm, faces, count, profile_segments)
+    before = _folds(bm)
+    snap = bm.copy()
+    err = _revolution_clip_walls(bm, faces, count, profile_segments)
+    if not err:
+        bm.normal_update()
+        if _CLIP_CACHE is not None:
+            _CLIP_CACHE.clear()
+        sel = [f for f in bm.faces if f.select]
+        # the part must still be read as itself (axis, sides) for the next change
+        if (_folds(bm) > before or revolution_clip_setup(bm, sel)[1] is not None
+                or revolution_clip_count(bm, sel) != count):
+            _restore(bm, snap)
+            err = "%d sides are too few for this recess: try another count." % count
+        if _CLIP_CACHE is not None:
+            _CLIP_CACHE.clear()
+    snap.free()
+    return err
+
+
+def _revolution_clip_walls(bm, faces, count, profile_segments=None):
+    """Flat walls made of several faces are joined into one face first (undone if the rebuild
+    fails)."""
     S, err = revolution_clip_setup(bm, faces, profile_segments)
     groups = _wall_groups(S) if not err else []
     if not groups:
@@ -628,8 +679,6 @@ def _revolution_clip_rebuild(bm, faces, count, profile_segments=None):
         _CLIP_CACHE.clear()     # the mesh changes from here on
     if err:
         return err
-    if count < 8:
-        return "Too few sides around this recess (8 at least)."
     if count < 3:
         return "Needs at least 3 sides."
     data = S["data"]
@@ -976,7 +1025,6 @@ def _revolution_clip_rebuild(bm, faces, count, profile_segments=None):
             return "An end cap is cut by the recess."
         caps_new.append((f, [G(k, j) for j in range(count)], f.normal.copy()))
 
-    from mathutils.bvhtree import BVHTree
     surf_list = ordered(surface)
     vmap, coords, ps = {}, [], []
     for f in surf_list:

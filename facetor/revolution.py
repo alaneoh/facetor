@@ -25,6 +25,7 @@ import bmesh
 import mathutils.geometry
 import numpy as np
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 from .core import (
     TAU,
@@ -118,7 +119,6 @@ def revolution_rings(bm, faces):
     # rings must follow each other like the points of a profile (a path)
     index = {v: i for i, ring in enumerate(rings) for v in ring["verts"]}
     adj = {i: set() for i in range(len(rings))}
-    fset = set(faces)
     for f in faces:
         ids = {index[v] for v in f.verts}
         if len(ids) > 2:
@@ -268,7 +268,6 @@ def revolution_rebuild(bm, faces, count, profile_segments=None, width=1.0):
     else:
         orig_rings = rings
     # orientation reference: the original faces
-    from mathutils.bvhtree import BVHTree
     vmap, coords, polys = {}, [], []
     for f in faces:
         poly = []
@@ -399,13 +398,22 @@ def revolution_count(bm, faces):
 # ---------------------------------------------------------------------------
 
 def _ring_clusters(verts, c, a, size, rmax):
-    htol, rtol = size * 2e-4, rmax * 0.005
-    data = sorted(((((v.co - c).dot(a), ((v.co - c) - a * (v.co - c).dot(a)).length), v) for v in verts),
-                  key=lambda x: x[0])
+    """Vertices grouped by height along a and radius around it (the first vertex of a ring sets
+    its height and radius), in rising height."""
+    htol, rtol = size * 2e-4, max(rmax * 0.005, 1e-9)
+    data = []
+    for v in verts:
+        d = v.co - c
+        h = d.dot(a)
+        data.append((h, (d - a * h).length, v))
+    data.sort(key=lambda x: (x[0], x[1]))
     rings = []
-    for (h, r), v in data:
-        for ring in rings:
-            if abs(ring["h"] - h) < htol and abs(ring["r"] - r) < max(rtol, 1e-9):
+    low = 0           # rings below it are too low for this vertex and every one after it
+    for h, r, v in data:
+        while low < len(rings) and h - rings[low]["h"] >= htol:
+            low += 1
+        for ring in rings[low:]:
+            if abs(ring["r"] - r) < rtol and abs(ring["h"] - h) < htol:
                 ring["verts"].append(v)
                 break
         else:
@@ -681,7 +689,6 @@ def revolution_cut_rebuild(bm, faces, count, profile_segments=None):
             t -= TAU
         return t
 
-    from mathutils.bvhtree import BVHTree
     vmap, coords, polys = {}, [], []
     rev_list = ordered(rev)
     for f in rev_list:

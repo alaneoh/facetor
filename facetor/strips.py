@@ -23,9 +23,11 @@
 import math
 import bmesh
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 from .core import (
     _face_components,
+    anchored_base,
     chain_end_corner,
     choose_ref_axis,
     edge_between,
@@ -33,6 +35,7 @@ from .core import (
     hole_points,
     keep_closed,
     keep_open,
+    orient_new_faces,
     resample_curve,
 )
 from .grid import _free_flat_side, _resize_chain
@@ -263,7 +266,6 @@ def strip_ends(faces, first=None):
     d2 = (loop[r2[1]].co - loop[r2[0]].co)
     if d1.length < 1e-12 or d2.length < 1e-12 or abs(d1.normalized().dot(d2.normalized())) < 0.98:
         return None, "The strip's two long sides aren't parallel (not an extrusion)."
-    n = len(loop)
     # sides S1 = r1 (i..j), S2 = r2 (k..l); A = j..k, B = l..i
     i, j = r1[0], r1[1]
     k, l = r2[0], r2[1]
@@ -278,7 +280,6 @@ def strip_ends(faces, first=None):
 
 def _ruled_ok(Apts, Bpts, closed, test_pts, tol):
     """Are all test points on the surface made of straight lines between the two end curves?"""
-    from mathutils.bvhtree import BVHTree
     n = max(len(Apts), len(Bpts), 8) * 2
     if closed:
         a = resample_curve(Apts, n, True)
@@ -314,10 +315,12 @@ def strip_check(faces, first=None):
     return info, None
 
 
-def strip_rebuild(bm, faces, count, closed_ref_axis=True, width=1.0, transform=None, first=None):
+def strip_rebuild(bm, faces, count, width=1.0, transform=None, first=None, trace=None, anchors=None):
     """Rebuild a messy extruded strip with `count` segments across. Returns error or None.
     width: an open strip's end curves are scaled around their corners (a fillet's width);
-    transform: point -> point applied to the new end curves instead (a hole's radius)."""
+    transform: point -> point applied to the new end curves instead (a hole's radius);
+    anchors: points of the first end where lines of the faces around end (a hole's rim), which
+    the new points of a closed ring are turned onto when they can be."""
     info, err = strip_check(faces, first)
     if err:
         return err
@@ -330,7 +333,7 @@ def strip_rebuild(bm, faces, count, closed_ref_axis=True, width=1.0, transform=N
         frame = hole_frame(Apts + Bpts)
         if frame is not None:
             # a hole / round wall: same angles on both outlines, so the columns follow the axis
-            newA, base = hole_points(frame, Apts, count)
+            newA, base = hole_points(frame, Apts, count, anchored_base(frame, Apts, anchors, count))
             newB, _ = hole_points(frame, Bpts, count, base)
             axis = frame[0]
             s = min(range(count), key=lambda i: ((newB[i] - newA[0]) - axis * (newB[i] - newA[0]).dot(axis)).length)
@@ -381,7 +384,7 @@ def strip_rebuild(bm, faces, count, closed_ref_axis=True, width=1.0, transform=N
     for v in interior:
         if any(f not in fset for f in v.link_faces):
             return "Some geometry is attached inside the selection."
-    ref_normal = sum((f.normal * f.calc_area() for f in faces), Vector())
+    samples = [(f.calc_center_median(), f.normal.copy()) for f in faces]
     mats = [f.material_index for f in faces]
     mat = max(set(mats), key=mats.count)
     smooth = sum(f.smooth for f in faces) * 2 >= len(faces)
@@ -430,6 +433,8 @@ def strip_rebuild(bm, faces, count, closed_ref_axis=True, width=1.0, transform=N
             if v.is_valid:
                 v.co = p
         a, b = ends
+        if trace is not None:
+            trace.append((list(a), closed))       # the line the count is along (overlay)
         S1 = info["S1"][1:-1] if info["S1"] else []
         S2 = info["S2"][1:-1] if info["S2"] else []
         new_faces = []
@@ -449,10 +454,8 @@ def strip_rebuild(bm, faces, count, closed_ref_axis=True, width=1.0, transform=N
         old_free = [v for v in list(A) + list(B) if v.is_valid and not v.link_faces]
         if old_free:
             bmesh.ops.delete(bm, geom=old_free, context="VERTS")
+        orient_new_faces(bm, new_faces, samples)
         bm.normal_update()
-        n_new = sum((f.normal * f.calc_area() for f in new_faces), Vector())
-        if n_new.dot(ref_normal) < 0:
-            bmesh.ops.reverse_faces(bm, faces=new_faces)
         for f in new_faces:
             f.select = True
         return True
@@ -603,7 +606,7 @@ def stacked_strips(faces):
     return out
 
 
-def stacked_rebuild(bm, parts, count):
+def stacked_rebuild(bm, parts, count, trace=None):
     """Rebuild stacked strips with `count` segments each, sharing the curves between them."""
     curves = {}            # key -> [chain, new points, pinned slots]
     for _, info in parts:
@@ -676,6 +679,8 @@ def stacked_rebuild(bm, parts, count):
             return new if old[0] is c[0] else new[::-1]
         for (part, info), (_, ref_normal, mat, smooth) in zip(parts, looks):
             a, b = oriented(info["A"]), oriented(info["B"])
+            if trace is not None:
+                trace.append((list(a), False))
             S1 = info["S1"][1:-1] if info["S1"] else []
             S2 = info["S2"][1:-1] if info["S2"] else []
             new_faces = []
@@ -1009,8 +1014,6 @@ def chain_only_columns(bm, info, count):
     chain, nrm, c0 = info["chain"], info["nrm"], info["c0"]
     pts = [v.co.copy() for v in chain]
     L = sum((b - a).length for a, b in zip(pts, pts[1:])) or 1.0
-    M = len(chain) - 1
-    cset = set(chain)
 
     def off(v):
         return (v.co - c0).dot(nrm)
@@ -1044,7 +1047,10 @@ def chain_only_columns(bm, info, count):
     old_faces = [f for faces, _, _ in info["sides"] for f in faces]
     ref = [(f.calc_center_median(), f.normal.copy()) for f in old_faces]
     mat, smooth = old_faces[0].material_index, old_faces[0].smooth
-    spacing = abs(T[1] - T[0]) / count
+    # a rail vertex is reused for a new line's end only when it lies on the line's plane (as
+    # chain_only_check reads planes): a looser snap bent the line's end over to a far vertex (3
+    # columns on the TopButton: 0.4 off), and the bent line was no chain any more for the next S
+    snap = min(0.25 * abs(T[1] - T[0]) / count, 0.02 * L)
 
     def do():
         bmesh.ops.delete(bm, geom=old_faces, context="FACES_ONLY")
@@ -1070,7 +1076,7 @@ def chain_only_columns(bm, info, count):
             for side in (0, 1):
                 rv = R[side]
                 near = min(rv[1:-1], key=lambda v: abs(off(v) - t), default=None)
-                if near is not None and abs(off(near) - t) < 0.25 * spacing and near not in used_ends:
+                if near is not None and abs(off(near) - t) < snap and near not in used_ends:
                     v = near
                 else:
                     k = next((k for k in range(len(rv) - 1) if off(rv[k]) < t < off(rv[k + 1])), None)
@@ -1145,6 +1151,8 @@ def chain_only_columns(bm, info, count):
         for v in (chain[0], chain[-1]):
             if v.is_valid and v not in used_ends and len(v.link_edges) == 2:
                 bmesh.ops.dissolve_verts(bm, verts=[v])
+        # the columns direction: the rail from one fixed line to the other, through the new lines
+        info["rail"] = [rows[0][0]] + [pair[0] for pair in line_ends] + [rows[1][0]]
         if not lines:
             return []
         return min(lines, key=lambda ln: abs(off(ln[1 if len(ln) > 2 else 0])))

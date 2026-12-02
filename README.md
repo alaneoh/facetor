@@ -9,7 +9,7 @@ Select a cylinder, a hole, a bevel, a fillet or a part of revolution, press
 the mesh stays connected, and the result updates live. Facetor works on any mesh
 and handles the messy topology of CAD exports (MoI3D, Fusion 360, Plasticity…).
 
-- Version: **1.0.2**
+- Version: **1.1.0**
 - Blender: **4.2 LTS and later**
 - License: **GPL-3.0-or-later**
 - Maintainer: Alanéo Houssart
@@ -22,9 +22,14 @@ and handles the messy topology of CAD exports (MoI3D, Fusion 360, Plasticity…)
   Blender's Bevel tool). A chamfer is rounded when its segments go up; width 0
   gives the sharp edge back.
 - **Fillet networks**: boxes bevelled on all their edges and corners where 3, 4, 5
-  or more fillets meet are rebuilt with Bevel's corner pattern.
+  or more fillets meet are rebuilt with Bevel's corner pattern (squared or
+  chamfered ones too, flat faces selected or not).
 - **Holes** in flat or curved areas, with or without a wall, including their
-  radius: select only the hole's edge loop.
+  radius: select only the hole's edge loop. **Boolean holes**: select the hole's
+  wall to change its number of sides and its radius; it is cut again cleanly.
+  The width of a round wall (a hole's, a pin's side) changes its radius.
+- **See what changes**: the direction being counted is drawn on the part (cyan
+  after S); type the count on the keyboard, it applies as you type.
 - **Parts of revolution** (rods, screw heads, domes), including slots and recesses
   (cross recesses too). **S** switches to the rings of the rounded part.
 - **Domes cut by other geometry**: the cut edge stays exactly as it is.
@@ -32,21 +37,25 @@ and handles the messy topology of CAD exports (MoI3D, Fusion 360, Plasticity…)
   fillets with messy ends.
 - **Rounded corners on flat n-gons**: select the corner's vertices or edges.
 - **Match several parts**: select them all, click the reference part last.
-- UVs, seams, sharp edges, creases and bevel weights are carried over.
-- Safe: if a result would tear the mesh, nothing changes and a message explains why.
+- UVs, seams, sharp edges, creases, bevel weights, vertex groups, colors and
+  other attributes are carried over.
+- Safe: if a result would tear the mesh, nothing changes and a message explains
+  why (and what to select instead).
 
 | | |
 |---|---|
+| ![See what you change](docs/images/preview_direction.png) | ![Boolean holes](docs/images/preview_hole.png) |
 | ![Tubes](docs/images/preview_tube.png) | ![Fillet networks](docs/images/preview_box.png) |
 | ![Domes cut by other geometry](docs/images/preview_domes.png) | ![CAD fillets](docs/images/preview_rightcover.png) |
 | ![Bevel width](docs/images/preview_width.png) | ![Profile shape](docs/images/preview_shape.png) |
+| ![Chamfers become round](docs/images/preview_chamfer.png) | |
 
 ## Installation
 
 **From Blender:** Edit > Preferences > Get Extensions, search for **Facetor**,
 click Install.
 
-**From disk:** download `facetor-1.0.2.zip` from the
+**From disk:** download `facetor-1.1.0.zip` from the
 [releases](../../releases), then Edit > Preferences > Get Extensions > arrow at
 the top right > Install from Disk (or drag the .zip into Blender).
 

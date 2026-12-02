@@ -18,15 +18,18 @@
 #
 # ***** END GPL LICENSE BLOCK *****
 
-"""UVs, seams, sharp edges and edge weights carried over to the rebuilt geometry, whatever the
-mode, plus the optional triangulation of the n-gons left by a change.
+"""UVs, seams, sharp edges, edge weights, vertex groups, colors and other attributes carried over
+to the rebuilt geometry, whatever the mode, plus the optional triangulation of the n-gons left
+by a change.
 
 Before a change every face, edge and vertex gets an id (temporary integer layers). After it:
 - loops of new faces, and loops of old faces whose vertex is new or moved, get their UV from the
   old faces: the old face nearest to the vertex if its UV agrees with the old face nearest to the
   new face (same UV island), otherwise extrapolated from the latter (a face never straddles an
   island border);
-- new or changed edges lying along an old seam / sharp / weighted chain get its marks.
+- new or changed edges lying along an old seam / sharp / weighted chain get its marks;
+- new vertices, faces and corners take the other attributes (vertex groups, colors, generic
+  ones) of the old vertex nearest, the old face under them, its corner nearest.
 """
 
 import math
@@ -38,6 +41,52 @@ from mathutils.geometry import barycentric_transform, intersect_point_line
 
 F_ID, E_ID, V_ID = "_facetor_f", "_facetor_e", "_facetor_v"
 EDGE_FLOAT_LAYERS = ("bevel_weight_edge", "crease_edge")
+
+
+# other attributes (vertex groups, colors, generic attributes): new elements take the values of
+# the old one nearest (vertex), under them (face) or nearest in that face (corner)
+_KINDS = ("bool", "int", "float", "float_vector", "float_color", "color", "string")
+
+
+def _specs(seq, deform=False):
+    """(kind, name) of the layers of seq worth carrying over (not Blender's hidden '.' ones,
+    not the Keeper's ids)."""
+    out = []
+    for kind in _KINDS + (("deform",) if deform else ()):
+        coll = getattr(seq.layers, kind, None)
+        if coll is None:
+            continue
+        for name in coll.keys():
+            if not name.startswith(".") and not name.startswith("_facetor"):
+                out.append((kind, name))
+    return out
+
+
+def _read(elem, seq, specs):
+    vals = []
+    for kind, name in specs:
+        lay = getattr(seq.layers, kind).get(name)
+        x = elem[lay]
+        if kind == "deform":
+            x = dict(x.items())
+        elif kind in ("float_vector", "float_color", "color"):
+            x = x.copy()
+        vals.append(x)
+    return vals
+
+
+def _write(elem, seq, specs, vals):
+    for (kind, name), x in zip(specs, vals):
+        lay = getattr(seq.layers, kind).get(name)
+        if lay is None:
+            continue
+        if kind == "deform":
+            dv = elem[lay]
+            dv.clear()
+            for k, w in x.items():
+                dv[k] = w
+        else:
+            elem[lay] = x
 
 
 def _layer(seq, name):
@@ -82,8 +131,27 @@ class Keeper:
         # UVs: old faces as triangles (positions + UV per layer)
         self.uv_layers = list(bm.loops.layers.uv.values())
         self.tris, self.face_tris = [], {}
-        if self.uv_layers:
-            for f in _region(bm):
+        # other attributes, read from the faces around the selection
+        self.v_specs, self.f_specs = _specs(bm.verts, deform=True), _specs(bm.faces)
+        self.l_specs = _specs(bm.loops)
+        region = _region(bm) if self.uv_layers or self.v_specs or self.f_specs or self.l_specs else []
+        self.f_vals, self.l_vals, self.v_vals, self.v_kd = {}, {}, [], None
+        if self.f_specs or self.l_specs:
+            for f in region:
+                if self.f_specs:
+                    self.f_vals[f[fl]] = _read(f, bm.faces, self.f_specs)
+                if self.l_specs:
+                    self.l_vals[f[fl]] = [(l.vert.co.copy(), _read(l, bm.loops, self.l_specs))
+                                          for l in f.loops]
+        if self.v_specs:
+            verts = {v for f in region for v in f.verts}
+            self.v_kd = mathutils.kdtree.KDTree(max(1, len(verts)))
+            for v in verts:
+                self.v_kd.insert(v.co, len(self.v_vals))
+                self.v_vals.append(_read(v, bm.verts, self.v_specs))
+            self.v_kd.balance()
+        if self.uv_layers or self.f_specs or self.l_specs:
+            for f in region:
                 loops = list(f.loops)
                 ids = []
                 for i in range(1, len(loops) - 1):
@@ -153,19 +221,25 @@ class Keeper:
         c = f.calc_center_median()
         n = f.normal
         votes = {}
-        for p in [c] + [v.co.lerp(c, 0.3) for v in f.verts]:
+        pts = [c] + [v.co.lerp(c, 0.3) for v in f.verts]
+        need = len(pts) // 2 + 1         # a majority: the other points can't change the answer
+        for p in pts:
             hit = self._nearest_same_side(p, n)
             if hit is not None:
                 fid = self.tris[hit[2]][2]
                 votes[fid] = votes.get(fid, 0) + 1
+                if votes[fid] >= need:
+                    return fid
         if votes:
             return max(votes, key=votes.get)
         hit = self.bvh.find_nearest(c)
         return self.tris[hit[2]][2] if hit[2] is not None else None
 
-    def _nearest_same_side(self, p, n):
-        """Nearest old triangle whose face looks the same way as n (within 60°), else None."""
-        hit = self.bvh.find_nearest(p)
+    def _nearest_same_side(self, p, n, hit=None):
+        """Nearest old triangle whose face looks the same way as n (within 60°), else None.
+        hit: bvh.find_nearest(p) when already known."""
+        if hit is None:
+            hit = self.bvh.find_nearest(p)
         if hit[2] is None:
             return None
         if n.length < 0.5 or self.tris[hit[2]][3].dot(n) > 0.5:
@@ -182,6 +256,9 @@ class Keeper:
         if fl is None or el is None or vl is None:
             return
         moved = {v for v in bm.verts if self._moved(v, vl)}
+        refs = {}           # new face -> old face under it
+        near_cache = {}     # vertex -> nearest old point
+        uv_cache = {}       # (vertex, reference face, triangle under it) -> UVs
         if self.uv_layers and self.tris:
             for f in bm.faces:
                 if f[fl] != 0 and f[fl] not in self.face_tris:
@@ -193,7 +270,7 @@ class Keeper:
                 if not todo:
                     continue
                 if new_face:
-                    fid = self._ref_face(f)
+                    fid = refs[f] = self._ref_face(f)
                     if fid is None:
                         continue
                     ref = self.face_tris[fid]
@@ -204,16 +281,55 @@ class Keeper:
                     u = self.tris[ti][1][0]
                     diag = max(diag, (u[0] - u[1]).length, (u[1] - u[2]).length, (u[2] - u[0]).length)
                 tol = max(1e-4, 0.25 * diag)
+                rid = fid if new_face else f[fl]
                 for l in todo:
                     p = l.vert.co
-                    a = self._uv_from(self._nearest_tri(ref, p), p)
-                    hit = self._nearest_same_side(p, f.normal)
-                    b = self._uv_from(hit[2], hit[0]) if hit is not None else None
-                    uv = b if b is not None and (a[0] - b[0]).length < tol else a
+                    # the nearest old point of a vertex, found once for the faces around it
+                    near = near_cache.get(l.vert)
+                    if near is None:
+                        near = near_cache[l.vert] = self.bvh.find_nearest(p)
+                    hit = self._nearest_same_side(p, f.normal, near)
+                    # the same vertex, reference face and triangle under it: the same UV
+                    key = (l.vert, rid, hit[2] if hit is not None else None)
+                    uv = uv_cache.get(key)
+                    if uv is None:
+                        a = self._uv_from(self._nearest_tri(ref, p), p)
+                        b = self._uv_from(hit[2], hit[0]) if hit is not None else None
+                        uv = uv_cache[key] = b if b is not None and (a[0] - b[0]).length < tol else a
                     for lay, q in zip(self.uv_layers, uv):
                         l[lay].uv = (q.x, q.y)
         if self.marks:
             self._apply_marks(el, moved)
+        if self.v_specs or self.f_specs or self.l_specs:
+            self._apply_others(fl, vl, refs)
+
+    def _apply_others(self, fl, vl, refs):
+        """Vertex groups, colors and generic attributes of the new elements (the modes leave
+        them empty); a new corner of an old face takes the face's own nearest corner."""
+        bm = self.bm
+        if self.v_specs and self.v_vals:
+            for v in bm.verts:
+                if v[vl] == 0:
+                    _write(v, bm.verts, self.v_specs, self.v_vals[self.v_kd.find(v.co)[1]])
+        if not (self.f_specs or self.l_specs) or not self.tris:
+            return
+        for f in bm.faces:
+            new_face = f[fl] == 0
+            if new_face:
+                fid = refs[f] if f in refs else self._ref_face(f)
+                if fid is None:
+                    continue
+                if self.f_specs and fid in self.f_vals:
+                    _write(f, bm.faces, self.f_specs, self.f_vals[fid])
+            else:
+                fid = f[fl]
+            src = self.l_vals.get(fid) if self.l_specs else None
+            if not src:
+                continue
+            for l in f.loops:
+                if new_face or l.vert[vl] == 0:
+                    p = l.vert.co
+                    _write(l, bm.loops, self.l_specs, min(src, key=lambda s: (s[0] - p).length_squared)[1])
 
     def _apply_marks(self, el, moved):
         bm = self.bm
@@ -253,7 +369,10 @@ class Keeper:
             return best
         eps = 1e-6 * self.size
         for e in bm.edges:
-            if e[el] != 0 and not any(v in moved for v in e.verts):
+            if e[el] != 0:
+                # an old edge keeps its own marks, moved or not: a diagonal of the flat faces
+                # beside a fillet made narrower lay almost along the marked outline of the fillet
+                # and was marked (it is no part of it)
                 continue
             a, b = e.verts[0].co, e.verts[1].co
             mid = near((a + b) / 2)
@@ -315,12 +434,40 @@ class Keeper:
                 pass
 
 
+def _reflex_corner(f):
+    """The vertex where a quad turns the wrong way (concave), or None."""
+    n = f.normal
+    loops = list(f.loops)
+    for i, lp in enumerate(loops):
+        a, b, c = loops[i - 1].vert.co, lp.vert.co, loops[(i + 1) % 4].vert.co
+        if (b - a).cross(c - b).dot(n) < -1e-12 * max((c - a).length_squared, 1e-30):
+            return lp.vert
+    return None
+
+
 def triangulate_ngons(bm, keeper):
-    """Triangulate what a change left: faces of more than 4 sides, and old triangles that got
-    a vertex more (beauty method). New quads (the rebuilt part) are kept."""
+    """Triangulate what a change left: faces of more than 4 sides, old triangles that got a
+    vertex more (beauty method) and concave quads (cut at their inner corner: an exporter
+    splitting them along the other diagonal folds them). Other new quads are kept."""
     fl = bm.faces.layers.int.get(F_ID)
-    ngons = [f for f in keeper.changed_faces() if f.is_valid and (
-        len(f.verts) > 4 or len(f.verts) == 4 and f[fl] != 0 and keeper.fcount.get(f[fl]) == 3)]
+    changed = [f for f in keeper.changed_faces() if f.is_valid]
+    ngons = [f for f in changed if
+             len(f.verts) > 4 or len(f.verts) == 4 and f[fl] != 0 and keeper.fcount.get(f[fl]) == 3]
     if ngons:
         bmesh.ops.triangulate(bm, faces=ngons, quad_method="BEAUTY", ngon_method="BEAUTY")
-    return len(ngons)
+    done = set(ngons)
+    n_conc = 0
+    for f in changed:
+        if f in done or not f.is_valid or len(f.verts) != 4:
+            continue
+        v = _reflex_corner(f)
+        if v is None:
+            continue
+        vs = list(f.verts)
+        opp = vs[(vs.index(v) + 2) % 4]
+        try:
+            bmesh.utils.face_split(f, v, opp)
+            n_conc += 1
+        except ValueError:
+            pass
+    return len(ngons) + n_conc

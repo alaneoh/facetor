@@ -31,6 +31,7 @@ from .core import (
     fit_circle,
     quad_components,
     quad_corners,
+    flat_regions,
     ordered,
 )
 from .grid import resample_bands
@@ -143,11 +144,60 @@ def find_round_part(bm, grids):
         if not f.select and sum(1 for v in f.verts if v in sel_verts) < 0.5 * len(f.verts):
             continue  # only touches the selection: it isn't the part being edited
         fit = fit_circle([v.co for v in f.verts])
-        if fit and fit[3] < 0.01 * fit[2]:
+        if fit and fit[3] < 0.01 * fit[2] and _spread_round(f, fit):
             best = f
             break
     return best
 
 
+def _spread_round(f, fit):
+    """The n-gon's vertices go round its circle without big gaps: a square face whose corner
+    was given a small fillet has every vertex on the square's circumscribed circle too (the
+    four corners and the tiny arc, Problem.blend), but three gaps of a quarter turn."""
+    centre, nrm, _, _ = fit
+    ref = next((v.co - centre for v in f.verts if (v.co - centre).length > 1e-12), None)
+    if ref is None:
+        return False
+    ex = (ref - nrm * ref.dot(nrm)).normalized()
+    ey = nrm.cross(ex)
+    angs = sorted(math.atan2((v.co - centre).dot(ey), (v.co - centre).dot(ex)) % (2 * math.pi)
+                  for v in f.verts)
+    gaps = sorted(b - a for a, b in zip(angs, angs[1:] + [angs[0] + 2 * math.pi]))
+    # (uneven CAD caps: a few T vertices halve some gaps, tiny edges add short ones)
+    return gaps[-1] <= 4.0 * gaps[len(gaps) // 2] + 1e-9
+
+
 def tri_count(bm):
     return sum(len(f.verts) - 2 for f in bm.faces)
+
+
+# reasons from the grid and round part tries: true but they don't say what to do
+_GRID_REASONS = ("quad patch", "Unexpected topology", "No round face found", "isn't round enough")
+
+
+def refusal(sel, reason):
+    """The message when no mode takes the selection: what to select instead, the reason after
+    it (for bug reports). Flat faces selected with the curved ones are the usual slip."""
+    reason = (reason or "").rstrip(".")
+    if reason and not any(k in reason for k in _GRID_REASONS):
+        return reason + "."
+    S = set(sel)
+    regions = flat_regions(S)
+    hint = None
+    if len(regions) >= 3:
+        areas = sorted(a for a, _ in regions)
+        med = areas[len(areas) // 2]
+        # a flat side: a CAD n-gon, or several faces in one plane, well above the usual face
+        flats = {f for a, reg in regions if a > 2.0 * med and
+                 (len(reg) >= 4 or any(len(f.verts) > 4 for f in reg)) for f in reg}
+        if flats and len(flats) < len(S) and any(
+                g in S and g not in flats for f in flats for e in f.edges for g in e.link_faces):
+            hint = ("Flat faces are selected with the rounded part: select only its curved faces "
+                    "(fillet, cylinder side), the flat faces around adapt")
+    if hint is None:
+        hint = ("This isn't a part Facetor can read: select only the curved faces of one round part "
+                "(fillet, bevel, cylinder side, dome), or the edge loop of a hole")
+    if not reason:
+        return hint + "."
+    reason = reason[0].lower() + reason[1:].replace(" (", ", ").replace(")", "")
+    return "%s (%s)." % (hint, reason)

@@ -21,7 +21,7 @@
 bl_info = {
     "name": "Facetor",
     "author": "Alanéo Houssart",
-    "version": (1, 0, 2),
+    "version": (1, 1, 0),
     "blender": (4, 2, 0),
     "location": "Edit Mode > Face menu (Ctrl+F) / Edge menu (Ctrl+E) > Facetor, or Alt+B",
     "description": "Change the number of segments of cylinders, holes, bevels, fillets and other round shapes while keeping their silhouette",
@@ -42,10 +42,12 @@ Modules:
     attributes  UVs, seams, sharp edges carried over; optional triangulation
     selection   which faces to process and how
     modal       the interactive operator (Alt+B), status bar, menu entry
+    overlay_direction  the active direction drawn in the viewport during the modal
 """
 
 import bpy
 
+from . import overlay_direction
 from .modal import MESH_OT_facetor, menu_func
 
 
@@ -67,6 +69,7 @@ def register():
 
 
 def unregister():
+    overlay_direction.remove_all()
     for km, kmi in addon_keymaps:
         try:
             km.keymap_items.remove(kmi)

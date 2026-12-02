@@ -23,6 +23,8 @@
 import math
 import bmesh
 import mathutils.kdtree
+from mathutils import Vector
+from mathutils.geometry import barycentric_transform
 
 from .core import (
     Grid,
@@ -125,7 +127,7 @@ def plan_grid(bm, g, d, count, op, ctx_profile):
     if closed and count < 3:
         return "A closed loop needs at least 3 segments.", None
     if count < 1:
-        return "Need at least 1 segment.", None
+        return "Needs at least 1 segment.", None
     profs = grid_profiles(g, d)
     K = len(profs)
     M = len(profs[0]) if closed else len(profs[0]) - 1
@@ -415,8 +417,6 @@ def _band_cut(bm, chain, ring):
 def _band_fill(bm, chain, ring, old):
     """Triangles between the new closed chain and the loop ring, cut evenly by angle around
     the chain's axis (a zip: each step goes on along the side whose next edge comes first)."""
-    from mathutils import Vector
-    from mathutils.geometry import barycentric_transform
     n, m = len(chain), len(ring)
     c = sum((v.co for v in chain), Vector()) / n
     nrm = Vector()
@@ -1117,10 +1117,15 @@ def extend_t_columns(bm, faces, max_iter=None):
             # a line running along the border (a row that only some parts have, e.g. the corners
             # of a fillet): taken out, its faces are joined two by two
             line = line_from(t, stems[0])
-            res = bmesh.ops.dissolve_edges(bm, edges=line, use_verts=True, use_face_split=False)
-            for g in res.get("region", []):
+            sel_verts = {v for g in fset for v in g.verts}
+            before = set(bm.faces)
+            bmesh.ops.dissolve_edges(bm, edges=line, use_verts=True, use_face_split=False)
+            # the faces kept, and the ones made by the dissolve inside the selection (it remakes
+            # the faces beside the line too: a cylinder with a row on one half only lost 10)
+            fset = {g for g in bm.faces if g in fset or
+                    (g not in before and all(v in sel_verts for v in g.verts))}
+            for g in fset:
                 g.select = True
-            fset = {g for g in bm.faces if g.select}
             queue = ordered(g for g in fset if len(g.verts) > 4)
             continue
         # side A..B holding t, and the opposite side C..D (A faces D, B faces C)

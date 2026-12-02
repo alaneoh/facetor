@@ -22,11 +22,18 @@
 
 
 
+import math
+
+import bmesh
+import bpy
+
+import numpy as np
+from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
-from .core import edge_between, hole_frame, hole_points, ordered, radial_scaler
+from .core import _projected_circle, anchored_base, edge_between, hole_frame, hole_points, ordered, radial_scaler
 from .grid import _free_flat_side, _resize_chain
-from .safety import guarded
+from .safety import _restore, guarded
 from .strips import strip_rebuild
 
 
@@ -174,9 +181,20 @@ def hole_rebuild(bm, loop, count, width=1.0):
         scale, err = _hole_width(bm, loops, wall, frame, width)
         if err:
             return err
+    # the rim's vertices where lines of the faces around end (a plate's corner lines): the new
+    # vertices are turned onto them when they can be, so the faces around stay convex
+    wall_edges = {e for f in wall for e in f.edges}
+    lset = set(loop)
+    anchors = [v.co.copy() for v in loop
+               if any(e not in wall_edges and e.other_vert(v) not in lset for e in v.link_edges)]
+    held = None
+    if count < len(anchors) < len(loop):
+        held = ("%d lines of the faces around end on this hole's rim: it needs %d sides at least."
+                % (len(anchors), len(anchors)))
     if wall:
-        return strip_rebuild(bm, wall, count, transform=scale, first=loop)
-    targets = hole_points(frame, pts, count)[0]
+        err = strip_rebuild(bm, wall, count, transform=scale, first=loop, anchors=anchors)
+        return held if err and held and err.startswith("This strip is joined") else err
+    targets = hole_points(frame, pts, count, anchored_base(frame, pts, anchors, count))[0]
     if scale is not None:
         targets = [scale(p) for p in targets]
 
@@ -186,6 +204,10 @@ def hole_rebuild(bm, loop, count, width=1.0):
         chain = _resize_chain(bm, loop, True, count, targets)
         if len(chain) != count:
             return False
+        # the new rim goes straight from one new vertex to the next (old vertices held by lines
+        # of the faces around left on it: a 3-side hole came out with 5)
+        if any(edge_between(chain[i], chain[(i + 1) % count]) is None for i in range(count)):
+            return False
         for v, p in zip(chain, targets):
             v.co = p
         for v in chain:
@@ -193,5 +215,421 @@ def hole_rebuild(bm, loop, count, width=1.0):
         return True
     ok, _ = guarded(bm, do)
     if not ok:
-        return "This hole's outline is joined to the mesh in a way that can't be changed safely."
+        return held or "This hole's outline is joined to the mesh in a way that can't be changed safely."
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Width on a cylinder's wall (a hole's wall, a pin's side) selected as faces: its radius
+# ---------------------------------------------------------------------------
+
+def wall_frame(faces, spread=1.25):
+    """(axis, centre, radius, u, w) if the faces all lie on one cylinder and go most of the way
+    around it (more than 210 degrees: a hole or a pin, not a fillet), else None. spread: how far
+    a vertex may be from the axis, in facet distances (1.25: prisms of 5+ sides; the overlay
+    takes 2.05 to draw the guide on a hole recut with 3 or 4 sides)."""
+    if len(faces) < 3:
+        return None
+    M = np.zeros((3, 3))
+    for f in faces:
+        n = np.array(tuple(f.normal))
+        M += f.calc_area() * np.outer(n, n)
+    tr = np.trace(M)
+    if tr < 1e-20:
+        return None
+    vals, vecs = np.linalg.eigh(M)
+    if vals[0] > 0.002 * tr:
+        return None             # the normals don't all lie in one plane
+    axis = Vector(tuple(vecs[:, 0])).normalized()
+    u0 = axis.orthogonal().normalized()
+    w0 = axis.cross(u0)
+    angles = sorted(math.atan2(f.normal.dot(w0), f.normal.dot(u0)) for f in faces)
+    gaps = [b - a for a, b in zip(angles, angles[1:])] + [angles[0] + 2 * math.pi - angles[-1]]
+    if max(gaps) > math.radians(150):
+        return None
+    pts = [v.co.copy() for v in ordered({v for f in faces for v in f.verts})]
+    fit = _projected_circle(pts, axis)
+    if fit is None:
+        return None
+    c0, r0, _, u, w = fit
+    # a prism (a few sides) as well as a fine cylinder: every face's plane at the same distance
+    # from the axis (least squares on the planes: centre and that distance)
+    rows, rhs = [], []
+    for f in faces:
+        n = f.normal - axis * f.normal.dot(axis)
+        if n.length < 0.5:
+            return None
+        n.normalize()
+        if n.dot(f.calc_center_median() - c0) < 0:
+            n = -n
+        rows.append((n.dot(u), n.dot(w), 1.0))
+        rhs.append(n.dot(f.verts[0].co - c0))
+    (cu, cw, rho), *_ = np.linalg.lstsq(np.array(rows), np.array(rhs), rcond=None)
+    if rho <= 1e-9 * r0:
+        return None
+    c = c0 + u * cu + w * cw
+    for (nu, nw, _), b in zip(rows, rhs):
+        if abs(b - nu * cu - nw * cw - rho) > 0.01 * rho:
+            return None
+    r = 0.0
+    for p in pts:
+        d = p - c
+        rr = (d - axis * d.dot(axis)).length
+        if rr < 0.99 * rho or rr > spread * rho:
+            return None
+        r = max(r, rr)
+    return axis, c, r, u, w
+
+
+def _simple_polygon(pts, normal):
+    """True if the polygon (3D points on a plane) doesn't cross itself."""
+    u = normal.orthogonal().normalized()
+    w = normal.cross(u)
+    P = [(p.dot(u), p.dot(w)) for p in pts]
+    n = len(P)
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    for i in range(n):
+        a, b = P[i], P[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            c, d = P[j], P[(j + 1) % n]
+            if cross(a, b, c) * cross(a, b, d) < 0 and cross(c, d, a) * cross(c, d, b) < 0:
+                return False
+    return True
+
+
+_HELD = "held"      # the border would leave the faces around it: out of this wall's range
+
+
+def _wall_targets(faces, frame, width):
+    """({vertex: new position}, None) or (None, error): the wall's radius `width` times, its
+    border slid on the faces around it (along the axis on their plane, or along the edge where
+    two of them meet). The error is _HELD when only the amount is wrong."""
+    axis, c, r, _, _ = frame
+    fset = set(faces)
+
+    def perp(d):
+        return d - axis * d.dot(axis)
+    new = {}
+    for v in ordered({v for f in faces for v in f.verts}):
+        d = v.co - c
+        h = d.dot(axis)
+        q = c + axis * h + perp(d) * width
+        planes = []
+        for f in v.link_faces:
+            if f in fset or f.normal.length < 0.5:
+                continue
+            n = f.normal.normalized()
+            if not any(abs(n.dot(m)) > 0.999 for m in planes):
+                planes.append(n)
+        if not planes:
+            new[v] = q
+            continue
+        if len(planes) == 1:
+            n = planes[0]
+            na = n.dot(axis)
+            if abs(na) < 0.1:
+                return None, ("This wall goes on in faces that aren't selected (or meets a flat "
+                              "side along its axis): select the whole round wall.")
+            new[v] = q + axis * (n.dot(v.co - q) / na)
+            continue
+        n1, n2 = min(((a, b) for i, a in enumerate(planes) for b in planes[i + 1:]),
+                     key=lambda ab: abs(ab[0].dot(ab[1])))
+        L = n1.cross(n2).normalized()
+        # along that edge to the wall's facet moved `width` times as far from the axis (a
+        # faceted wall: its facets stay flat); on a corner of the wall, between its facets
+        ts = []
+        for f in v.link_faces:
+            if f in fset:
+                nw = perp(f.normal)
+                if nw.length > 0.5 and abs(nw.normalized().dot(L)) > 0.05:
+                    nw.normalize()
+                    ts.append((width - 1.0) * nw.dot(v.co - c) / nw.dot(L))
+        if not ts:
+            return None, _HELD
+        new[v] = v.co + L * (sum(ts) / len(ts))
+    # the faces around keep their shape: the wall must not cross their other edges
+    for g in ordered({g for v in new for g in v.link_faces}):
+        pts = [new.get(x, x.co) for x in g.verts]
+        nrm = Vector()
+        for a, b in zip(pts, pts[1:] + pts[:1]):
+            nrm += a.cross(b)
+        if nrm.length < 1e-12 or nrm.normalized().dot(g.normal) < 0.9 or \
+                not _simple_polygon(pts, g.normal):
+            return None, _HELD
+    return new, None
+
+
+def wall_radius(bm, faces, frame, width, recut=True):
+    """Scales the wall's radius `width` times around its axis: None, or an error (nothing
+    changed). Out of the sliding range the hole is cut again (`recut`: the faces are then new
+    ones); if it can't be, the error gives the widths this wall can take."""
+    if width < 1e-4:
+        return "A wall's radius can't be 0: use a width above 0."
+    new, err = _wall_targets(faces, frame, width)
+    if err == _HELD and recut:
+        snap = bm.copy()
+        try:
+            if wall_recut(bm, faces, frame, width) is None:
+                return None
+            _restore(bm, snap)
+        finally:
+            snap.free()
+        faces = [f for f in bm.faces if f.select]
+        frame = wall_frame(faces) or frame
+    if err == _HELD:
+        # the furthest width that works on this side of 1 (bisection)
+        good, bad = 1.0, width
+        for _ in range(14):
+            mid = 0.5 * (good + bad)
+            if _wall_targets(faces, frame, mid)[1] is None:
+                good = mid
+            else:
+                bad = mid
+        side = "smallest" if width < 1.0 else "largest"
+        good = math.ceil(good * 100 - 1e-6) / 100 if width < 1.0 else math.floor(good * 100 + 1e-6) / 100
+        return "The faces around this wall hold its border: %s width %.2f here." % (side, good)
+    if err:
+        return err
+    for v, p in new.items():
+        v.co = p
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Out of the sliding range: the hole is closed again (the faces around it joined back) and cut
+# anew with the same cutter at the new radius (exact boolean)
+# ---------------------------------------------------------------------------
+
+def _cutter_sides(faces, frame):
+    """(sides, angle of the first cutter vertex) of the prism that cut the wall, or None."""
+    axis, _, _, u, w = frame
+    angs = []
+    for f in faces:
+        n = f.normal
+        if n.dot(f.calc_center_median() - frame[1]) < 0:
+            n = -n                  # a hole's wall faces the axis: the cutter's facet faces out
+        angs.append(math.atan2(n.dot(w), n.dot(u)))
+    angs.sort()
+    clusters = []
+    for a in angs:
+        if clusters and a - clusters[-1][-1] < math.radians(0.5):
+            clusters[-1].append(a)
+        else:
+            clusters.append([a])
+    if len(clusters) > 1 and clusters[0][0] + 2 * math.pi - clusters[-1][-1] < math.radians(0.5):
+        clusters[0] = [a - 2 * math.pi for a in clusters.pop()] + clusters[0]
+    facets = sorted(sum(cl) / len(cl) for cl in clusters)
+    if len(facets) < 3:
+        return None
+    gaps = [b - a for a, b in zip(facets, facets[1:])] + [facets[0] + 2 * math.pi - facets[-1]]
+    sides = round(2 * math.pi / min(gaps))
+    if sides < 3 or sides > 512:
+        return None
+    step = 2 * math.pi / sides
+    # every facet a whole number of steps from the others
+    if any(abs(g / step - round(g / step)) > 0.1 for g in gaps):
+        return None
+    s = sum(math.sin(a / step * 2 * math.pi) for a in facets)
+    c = sum(math.cos(a / step * 2 * math.pi) for a in facets)
+    phase = math.atan2(s, c) / (2 * math.pi) * step
+    return sides, phase
+
+
+def _edge(a, b):
+    for e in a.link_edges:
+        if e.other_vert(a) is b:
+            return e
+    return None
+
+
+def _heal(bm, faces):
+    """Deletes the wall and joins the faces around it back (each facet split by the hole made
+    whole again). None, or an error (the mesh is then left half done: restore it)."""
+    fset = set(faces)
+    rim = [v for v in ordered({v for f in faces for v in f.verts})
+           if any(g not in fset for g in v.link_faces)]
+    if not rim:
+        return "This wall has no border."
+    around = ordered({g for v in rim for g in v.link_faces if g not in fset})
+    span = max((v.co - rim[0].co).length for v in rim) or 1.0
+    planes = []             # (normal, offset)
+    plane_of = {}
+    for g in around:
+        n = g.normal.normalized()
+        d = n.dot(g.verts[0].co)
+        for i, (m, e) in enumerate(planes):
+            if n.dot(m) > 0.9999 and abs(d - e) < 1e-4 * span:
+                plane_of[g] = i
+                break
+        else:
+            plane_of[g] = len(planes)
+            planes.append((n, d))
+    lines = {}
+    for v in rim:
+        ps = frozenset(plane_of[g] for g in v.link_faces if g not in fset)
+        if len(ps) == 2:
+            lines.setdefault(ps, []).append(v)
+        elif len(ps) > 2:
+            return "The hole meets a corner of the faces around it."
+    if any(len(vs) != 2 for vs in lines.values()):
+        return "The hole's border doesn't cross the edges around it cleanly."
+    bmesh.ops.delete(bm, geom=list(faces), context="FACES")
+    # each pair on an edge line joined by an edge along it (shared by the facets on both sides)
+    links = {}
+    for ps, (a, b) in lines.items():
+        e = _edge(a, b) or bm.edges.new((a, b))
+        for p in ps:
+            links.setdefault(p, []).append(e)
+    JOIN = "The faces around the hole can't be joined back."
+    by_plane = {}
+    for g in around:
+        if g.is_valid:
+            by_plane.setdefault(plane_of[g], []).append(g)
+    for p, group in sorted(by_plane.items(), key=lambda kv: kv[0]):
+        gset = set(group)
+        adj = {}
+        border = set()
+        for g in group:
+            for e in g.edges:
+                if len(e.link_faces) == 1:
+                    border.add(e)
+        for e in list(border) + [e for e in links.get(p, []) if e not in border]:
+            for v in e.verts:
+                adj.setdefault(v, []).append(e)
+        if not adj:
+            if len(group) > 1:
+                bmesh.ops.dissolve_faces(bm, faces=group)
+            continue
+        if any(len(es) != 2 for es in adj.values()):
+            return JOIN
+        seen = set()
+        fills = []
+        for v0 in ordered(adj):
+            if v0 in seen:
+                continue
+            cyc, prev, cur = [v0], None, v0
+            seen.add(v0)
+            while True:
+                e = adj[cur][0] if adj[cur][0] is not prev else adj[cur][1]
+                nxt = e.other_vert(cur)
+                if nxt is v0:
+                    break
+                if nxt in seen:
+                    return JOIN
+                cyc.append(nxt)
+                seen.add(nxt)
+                prev, cur = e, nxt
+            if len(cyc) < 3:
+                return JOIN
+            # the fill runs against the facet on the other side of its edges
+            for i in range(len(cyc)):
+                e = _edge(cyc[i], cyc[(i + 1) % len(cyc)])
+                lp = next((l for l in e.link_loops if l.face in gset), None)
+                if lp is not None:
+                    if lp.vert is cyc[i]:
+                        cyc.reverse()
+                    break
+            try:
+                fills.append(bm.faces.new(cyc))
+            except ValueError:
+                return JOIN
+        res = bmesh.ops.dissolve_faces(bm, faces=fills + [g for g in group if g.is_valid])
+        if not res.get("region"):
+            return JOIN
+    # the points left on the edges the hole crossed (straight there now)
+    for a, b in lines.values():
+        for v in (a, b):
+            if v.is_valid and len(v.link_edges) == 2:
+                d1, d2 = (e.other_vert(v).co - v.co for e in v.link_edges)
+                if d1.length > 1e-9 and d2.length > 1e-9 and \
+                        d1.normalized().dot(d2.normalized()) < -0.9999:
+                    bmesh.ops.dissolve_verts(bm, verts=[v])
+    return None
+
+
+def recut_ok(faces, frame):
+    """The cutter's side count if the wall can be cut again with another count (a hole cut by
+    a regular prism, no CAD triangle fans around it), else None."""
+    cut = _cutter_sides(faces, frame)
+    if cut is None:
+        return None
+    fset = set(faces)
+    if any(len(g.verts) == 3 for f in faces for v in f.verts for g in v.link_faces if g not in fset):
+        return None
+    return cut[0]
+
+
+def wall_recut(bm, faces, frame, width, sides=None):
+    """The wall cut again at `width` times its radius, with `sides` sides (its own count if
+    None): None, or an error (the mesh is then left changed: restore it)."""
+    cut = _cutter_sides(faces, frame)
+    if cut is None:
+        return "This hole wasn't cut by a regular prism: it can't be cut again."
+    own, phase = cut
+    sides = sides or own
+    a0 = phase + math.pi / sides        # one facet keeps the direction of an old one
+    axis, c, r, u, w = frame
+    hs = [(v.co - c).dot(axis) for f in faces for v in f.verts]
+    h0, h1 = min(hs) - 2 * r * max(width, 1.0), max(hs) + 2 * r * max(width, 1.0)
+    err = _heal(bm, faces)
+    if err:
+        return err
+    R = r * width
+    me_a = bpy.data.meshes.new("_facetor_a")
+    me_b = bpy.data.meshes.new("_facetor_b")
+    bm.to_mesh(me_a)
+    cb = bmesh.new()
+    ring = []
+    for h in (h0, h1):
+        ring.append([cb.verts.new(c + axis * h + (u * math.cos(a0 + k * 2 * math.pi / sides) +
+                                                  w * math.sin(a0 + k * 2 * math.pi / sides)) * R)
+                     for k in range(sides)])
+    for k in range(sides):
+        cb.faces.new((ring[0][k], ring[0][(k + 1) % sides], ring[1][(k + 1) % sides], ring[1][k]))
+    cb.faces.new(list(reversed(ring[0])))
+    cb.faces.new(ring[1])
+    bmesh.ops.recalc_face_normals(cb, faces=list(cb.faces))
+    cb.to_mesh(me_b)
+    cb.free()
+    oa = bpy.data.objects.new("_facetor_a", me_a)
+    ob = bpy.data.objects.new("_facetor_b", me_b)
+    scene = bpy.context.scene
+    scene.collection.objects.link(oa)
+    scene.collection.objects.link(ob)
+    result = None
+    try:
+        mod = oa.modifiers.new("cut", "BOOLEAN")
+        mod.object, mod.operation, mod.solver = ob, "DIFFERENCE", "EXACT"
+        dg = bpy.context.evaluated_depsgraph_get()
+        dg.update()
+        result = bpy.data.meshes.new_from_object(oa.evaluated_get(dg), depsgraph=dg)
+        bm.clear()
+        bm.from_mesh(result)
+    finally:
+        bpy.data.objects.remove(oa)
+        bpy.data.objects.remove(ob)
+        for m in (me_a, me_b, result):
+            if m is not None:
+                bpy.data.meshes.remove(m)
+    # the new wall selected
+    # (on a cutter's facet: its plane at the apothem, its vertices inside the circle)
+    tol = 0.01 * R
+    apo = R * math.cos(math.pi / sides)
+    lo, hi = min(hs) - 2 * R, max(hs) + 2 * R
+    for f in bm.faces:
+        n = f.normal - axis * f.normal.dot(axis)
+        ok = abs(f.normal.dot(axis)) < 0.1 and abs(abs(n.normalized().dot(f.verts[0].co - c)) - apo) < tol
+        for v in f.verts if ok else ():
+            d = v.co - c
+            h = d.dot(axis)
+            if (d - axis * h).length > R + tol or not lo < h < hi:
+                ok = False
+                break
+        f.select_set(ok)
+    if not any(f.select for f in bm.faces):
+        return "The hole couldn't be cut again."
     return None
