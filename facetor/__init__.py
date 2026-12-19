@@ -21,7 +21,7 @@
 bl_info = {
     "name": "Facetor",
     "author": "Alanéo Houssart",
-    "version": (1, 1, 0),
+    "version": (1, 1, 1),
     "blender": (4, 2, 0),
     "location": "Edit Mode > Face menu (Ctrl+F) / Edge menu (Ctrl+E) > Facetor, or Alt+B",
     "description": "Change the number of segments of cylinders, holes, bevels, fillets and other round shapes while keeping their silhouette",
@@ -42,6 +42,7 @@ Modules:
     attributes  UVs, seams, sharp edges carried over; optional triangulation
     selection   which faces to process and how
     modal       the interactive operator (Alt+B), status bar, menu entry
+    (here)      registration and the add-on preferences (Direction Line Size)
     overlay_direction  the active direction drawn in the viewport during the modal
 """
 
@@ -51,7 +52,23 @@ from . import overlay_direction
 from .modal import MESH_OT_facetor, menu_func
 
 
-classes = (MESH_OT_facetor,)
+class FacetorPreferences(bpy.types.AddonPreferences):
+    bl_idname = __package__
+
+    line_size: bpy.props.FloatProperty(
+        name="Direction Line Size",
+        description="Size of the line and arrows showing the direction being changed",
+        default=1.0, min=0.25, max=3.0, soft_min=0.5, soft_max=2.0, step=10, precision=2,
+    )
+
+    def draw(self, context):
+        # like Preferences > Interface > Resolution Scale: label on the left, number with arrows
+        self.layout.use_property_split = True
+        self.layout.use_property_decorate = False
+        self.layout.prop(self, "line_size")
+
+
+classes = (FacetorPreferences, MESH_OT_facetor)
 addon_keymaps = []
 
 

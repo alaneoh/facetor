@@ -28,10 +28,12 @@ from mathutils.geometry import barycentric_transform
 
 from .core import (
     Grid,
+    _face_components,
     bevel_corner,
     choose_ref_axis,
     custom_profile,
     edge_between,
+    extract_grid,
     grid_profiles,
     keep_closed,
     keep_open,
@@ -103,7 +105,7 @@ def collapse_to_corners(bm, g, d):
     """Width 0: every profile of the open grid g (direction d) is merged into its corner point,
     so the bevel becomes a sharp edge. Returns (error message or None, corner points)."""
     if g.cyclic[d]:
-        return "A width of 0 needs a bevel between two faces (not a closed loop).", None
+        return "A width of 0 needs a bevel between two faces, not a closed loop.", None
     profs = grid_profiles(g, d)
     rails_cyclic = g.cyclic[1 - d]
     corners = [bevel_corner(profs, k, g.fset, rails_cyclic) for k in range(len(profs))]
@@ -118,6 +120,50 @@ def collapse_to_corners(bm, g, d):
             verts.add(v)
     bmesh.ops.remove_doubles(bm, verts=ordered(verts), dist=1e-6 * size)
     return None, corners
+
+
+def collapse_ring(bm, g):
+    """Width 0 on a closed ring of faces whose loop has fillets between straight parts: a box
+    bevelled in two passes, its vertical edges first, then the top and bottom loops. The fillets
+    across the ring go first, then those along the loop on the band left.
+    Returns (error message or None, corner points); (None, None) when g isn't such a ring."""
+    cyc = [k for k in (0, 1) if g.cyclic[k]]
+    if len(cyc) != 1 or not cyclic_curved_runs(g, cyc[0]):
+        return None, None
+    cd, od = cyc[0], 1 - cyc[0]
+    points = []
+    if curved_runs(g, od):
+        for band in resample_bands(g, od):
+            gg = g if band is None else _subgrid(g, od, band[0], band[1])
+            err, pts = collapse_to_corners(bm, gg, od)
+            if err:
+                return err, None
+            points.extend(pts)
+    rest = ordered([f for f in g.fset if f.is_valid])
+    for comp in (_face_components(rest) if rest else []):
+        g2, err = extract_grid(comp)
+        if err or g2 is None:
+            return err or "The faces left after the first fillets aren't a clean grid.", None
+        c2 = [k for k in (0, 1) if g2.cyclic[k]]
+        if len(c2) == 1:
+            bands = [(c2[0], _subgrid(g2, c2[0], lo, hi)) for lo, hi in cyclic_curved_runs(g2, c2[0])]
+        elif not c2:
+            # only the curved faces were selected: each fillet along the loop is a piece of its own
+            dims = [k for k in (0, 1) if curved_runs(g2, k)]
+            if len(dims) != 1:
+                return "Couldn't tell which way the fillets left after the first ones run.", None
+            bands = [(dims[0], g2 if b is None else _subgrid(g2, dims[0], b[0], b[1]))
+                     for b in resample_bands(g2, dims[0])]
+        else:
+            continue
+        for k, sub in bands:
+            err, pts = collapse_to_corners(bm, sub, k)
+            if err:
+                return err, None
+            points.extend(pts)
+    if not points:
+        return "A width of 0 needs a bevel between two faces, not a closed loop.", None
+    return None, points
 
 
 def plan_grid(bm, g, d, count, op, ctx_profile):
@@ -1205,17 +1251,22 @@ def _nearest_rail(plan, i, a):
 # ---------------------------------------------------------------------------
 
 def _subgrid(g, d, lo, hi):
-    """Band of the grid between vertex indices lo..hi along dimension d (d must be open)."""
+    """Band of the grid between vertex indices lo..hi along dimension d. On a closed dimension
+    hi may pass its size (the band wraps round)."""
     sg = Grid()
     sg.V, sg.faces = {}, {}
+    m = g.n[d] if g.cyclic[d] else None
+
+    def off(a):
+        return (a - lo) % m if m else a - lo
     for (i, j), v in g.V.items():
-        a = i if d == 0 else j
-        if lo <= a <= hi:
-            sg.V[(i - lo, j) if d == 0 else (i, j - lo)] = v
+        a = off(i if d == 0 else j)
+        if 0 <= a <= hi - lo:
+            sg.V[(a, j) if d == 0 else (i, a)] = v
     for (fi, fj), val in g.faces.items():
-        a = fi if d == 0 else fj
-        if lo <= a < hi:
-            sg.faces[(fi - lo, fj) if d == 0 else (fi, fj - lo)] = val
+        a = off(fi if d == 0 else fj)
+        if 0 <= a < hi - lo:
+            sg.faces[(a, fj) if d == 0 else (fi, a)] = val
     sg.fset = {val[0] for val in sg.faces.values()}
     sg.extras = getattr(g, "extras", {})
     n = list(g.n)
@@ -1233,6 +1284,8 @@ def curved_runs(g, d, min_turn=math.radians(0.5), max_turn=math.radians(60)):
     n = len(profs[0])
     turn = [0.0] * n
     ratio = [99.0] * n
+    # mean length of each segment a..a+1 over the profiles
+    seg = [sum((p[a + 1].co - p[a].co).length for p in profs) / len(profs) for a in range(n - 1)]
     for a in range(1, n - 1):
         vals, rats = [], []
         for p in profs:
@@ -1274,6 +1327,17 @@ def curved_runs(g, d, min_turn=math.radians(0.5), max_turn=math.radians(60)):
         def run_med(lo, hi):
             ts = sorted(turn[lo + 1:hi]) or [0.0]
             return ts[len(ts) // 2]
+
+        def gap_bends(phi, lo, m):
+            # a long segment between the pieces must turn like the arc it would be a chord of: a
+            # straight wall between two fillets of the same radius (a box bevelled in two passes)
+            # only turns by half a segment at each end
+            arc_seg = sorted(seg[x] for x in range(len(seg)) if any(a <= x < b for a, b in runs))
+            l = arc_seg[len(arc_seg) // 2] if arc_seg else 0.0
+            long_gap = max(seg[phi:lo] or [0.0])
+            if l <= 0 or long_gap < 1.5 * l:
+                return True
+            return sum(turn[phi:lo + 1]) > 0.6 * m * (1 + long_gap / l)
         merged = [runs[0]]
         last = runs[0]
         for lo, hi in runs[1:]:
@@ -1285,11 +1349,51 @@ def curved_runs(g, d, min_turn=math.radians(0.5), max_turn=math.radians(60)):
             # like the arc, same radius on both sides (two different fillets stay apart)
             if gap and lo - phi <= 2 and any(ratio[x] >= 2.5 for x in range(phi, lo + 1)) \
                     and all(min_turn < t < max_turn and 0.5 * med < t < 2 * med for t in gap) \
-                    and min(m1, m2) > 0 and max(m1, m2) / min(m1, m2) < 1.6:
+                    and min(m1, m2) > 0 and max(m1, m2) / min(m1, m2) < 1.6 \
+                    and gap_bends(phi, lo, med):
                 merged[-1] = (plo, hi)
             else:
                 merged.append((lo, hi))
         runs = merged
+    return runs
+
+
+def cyclic_curved_runs(g, d, min_turn=math.radians(0.5), max_turn=math.radians(60)):
+    """Vertex index ranges (lo, hi) along the closed dimension d that are fillets between
+    straight parts: the rounded corners of a box seen from above. hi may pass n (it wraps).
+    [] when the loop has no straight part (a cylinder) or no fillet."""
+    profs = grid_profiles(g, d)
+    n = len(profs[0])
+    if n < 4:
+        return []
+    turn, ratio = [0.0] * n, [99.0] * n
+    for a in range(n):
+        vals, rats = [], []
+        for p in profs:
+            v1, v2 = p[a].co - p[a - 1].co, p[(a + 1) % n].co - p[a].co
+            if v1.length > 1e-12 and v2.length > 1e-12:
+                vals.append(v1.angle(v2))
+                rats.append(max(v1.length, v2.length) / min(v1.length, v2.length))
+        turn[a] = sum(vals) / len(vals) if vals else 0.0
+        ratio[a] = sum(rats) / len(rats) if rats else 99.0
+
+    def inside(a):
+        a %= n
+        return min_turn < turn[a] < max_turn and ratio[a] < 2.5
+    start = next((a for a in range(n) if not inside(a)), None)
+    if start is None:
+        return []
+    runs, a = [], start + 1
+    while a < start + n:
+        if inside(a):
+            b = a
+            while b + 1 < start + n and inside(b + 1):
+                b += 1
+            lo = (a - 1) % n
+            runs.append((lo, lo + (b + 1) - (a - 1)))
+            a = b + 1
+        else:
+            a += 1
     return runs
 
 

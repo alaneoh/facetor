@@ -27,6 +27,7 @@ import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from .attributes import E_ID
 from .core import (
     TAU,
     _projected_circle,
@@ -77,12 +78,113 @@ def _revolution_axis(bm, faces):
 
 
 def revolution_rings(bm, faces):
-    """Group the vertices into rings around the axis. Returns (axis, centre, rings) or (None, error).
-    rings: list ordered along the profile, each dict(h, r, verts) (a pole has r = 0 and one vertex)."""
+    """Group the vertices into rings around the axis. Returns (axis, centre, rings, ends) or
+    (None, error). rings: list ordered along the profile, each dict(h, r, verts) (a pole has r = 0
+    and one vertex). ends: open ends that aren't a ring (see _ragged_ends), usually []."""
     ax = _revolution_axis(bm, faces)
-    if ax is None:
-        return None, "No round section found to get the axis from."
-    c, a, rmax = ax
+    if ax is not None:
+        res, err = _rings_around(faces, ax[0], ax[1], ax[2])
+        if not err:
+            return res + ([],), None
+    else:
+        err = "No round section found to get the axis from."
+    res = _ragged_ends(bm, faces, ax)
+    if res is not None:
+        return res, None
+    return None, err
+
+
+def _angles_frame(a):
+    u = a.orthogonal().normalized()
+    return u, a.cross(u)
+
+
+def _ragged_ends(bm, faces, ax=None):
+    """A part of revolution whose open end isn't a ring: a border loop going once round the axis
+    at changing heights (a boss whose wall stops on a step, a slanted cut). The faces touching it
+    (one row) go from the last ring to that loop. Returns (a, c, rings, ends) or None;
+    ends: list of dict(loop, ring, band), the loop in rising angle (frame _angles_frame(a))."""
+    loops = selection_boundary(faces)
+    if not loops:
+        return None
+    cands = [(ax[0], ax[1].normalized())] if ax is not None else []
+    cands += [(c, a.normalized()) for c, a in _axis_candidates(bm, faces)]
+    tried = []
+    for c, a in cands:
+        if any((c - c2).length < 1e-9 and a.dot(a2) > 1 - 1e-9 for c2, a2 in tried):
+            continue
+        tried.append((c, a))
+        res = _ragged_on_axis(faces, loops, c, a)
+        if res is not None:
+            return res
+    return None
+
+
+def _ragged_on_axis(faces, loops, c, a):
+    u, w = _angles_frame(a)
+    allv = {v for f in faces for v in f.verts}
+    rmax = max(((v.co - c) - a * (v.co - c).dot(a)).length for v in allv)
+    if rmax < 1e-12:
+        return None
+    size = max(rmax, max(abs((v.co - c).dot(a)) for v in allv))
+    htol, rtol = size * 2e-4, rmax * 0.01
+
+    def hr(v):
+        d = v.co - c
+        h = d.dot(a)
+        return h, (d - a * h).length
+    ragged = []
+    for loop in loops:
+        hs = [hr(v) for v in loop]
+        if (max(h for h, _ in hs) - min(h for h, _ in hs) < htol and
+                max(r for _, r in hs) - min(r for _, r in hs) < rtol):
+            continue        # a clean ring: the usual end
+        if len(loop) < 6 or min(r for _, r in hs) < 0.2 * rmax:
+            return None
+        angs = [math.atan2((v.co - c).dot(w), (v.co - c).dot(u)) for v in loop]
+        steps = [((angs[(i + 1) % len(loop)] - angs[i] + math.pi) % TAU) - math.pi for i in range(len(loop))]
+        total = sum(steps)
+        if abs(abs(total) - TAU) > 0.1:
+            return None     # doesn't go once round the axis
+        if total < 0:
+            loop = loop[::-1]
+            steps = [-s for s in steps[::-1]]
+            steps = steps[1:] + steps[:1]
+        # always forward (or straight along the axis: a step), never back
+        if min(steps) < -0.02 or max(steps) > math.pi / 2:
+            return None
+        ragged.append(loop)
+    if not ragged:
+        return None
+    lset = {v for loop in ragged for v in loop}
+    band = [f for f in faces if any(v in lset for v in f.verts)]
+    bset = set(band)
+    core = [f for f in faces if f not in bset]
+    if not core:
+        return None
+    res, err = _rings_around(core, c, a, max(hr(v)[1] for f in core for v in f.verts))
+    if err:
+        return None
+    a, c, rings = res
+    ring_of = {v: i for i, ring in enumerate(rings) for v in ring["verts"]}
+    ends = []
+    for loop in ragged:
+        lv = set(loop)
+        fs = [f for f in band if any(v in lv for v in f.verts)]
+        ids = {ring_of.get(v, -1) for f in fs for v in f.verts if v not in lv}
+        if len(ids) != 1 or -1 in ids:
+            return None     # the faces at that end must go from one ring to the loop
+        i = ids.pop()
+        if i not in (0, len(rings) - 1) or rings[i]["r"] == 0 or any(e["ring"] is rings[i] for e in ends):
+            return None
+        ends.append(dict(loop=loop, ring=rings[i], band=fs))
+    if sum(len(e["band"]) for e in ends) != len(band):
+        return None
+    return a, c, rings, ends
+
+
+def _rings_around(faces, c, a, rmax):
+    """revolution_rings once the axis is known: ((a, c, rings), None) or (None, error)."""
     verts = ordered({v for f in faces for v in f.verts})
     size = max(rmax, max(abs((v.co - c).dot(a)) for v in verts))
     htol, rtol = size * 2e-4, rmax * 0.01
@@ -193,7 +295,7 @@ def revolution_profile_count(bm, faces):
     res, err = revolution_rings(bm, faces)
     if err:
         return None
-    a, c, rings = res
+    a, c, rings = res[:3]
     pts = [Vector((r["r"], r["h"], 0.0)) for r in rings]
     runs = profile_runs(pts)
     return max((hi - lo for lo, hi in runs), default=None)
@@ -238,11 +340,23 @@ def revolution_rebuild(bm, faces, count, profile_segments=None, width=1.0):
     res, err = revolution_rings(bm, faces)
     if err:
         return err
-    a, c, rings = res
+    a, c, rings, ends = res
+    # ragged open ends: which side of the profile each one is on (the ring dicts change below)
+    end_sides = [0 if e["ring"] is rings[0] else -1 for e in ends]
+    band = {f for e in ends for f in e["band"]}
+    core = [f for f in faces if f not in band]
     if abs(width - 1.0) > 1e-6:
-        rings, err = scale_profile_runs(rings, width)
+        # each ragged end goes on straight from its ring to the middle of its loop
+        ext = list(rings)
+        for e, side in zip(ends, end_sides):
+            hs = [((v.co - c).dot(a), ((v.co - c) - a * (v.co - c).dot(a)).length) for v in e["loop"]]
+            virt = {"h": sum(h for h, _ in hs) / len(hs), "r": sum(r for _, r in hs) / len(hs), "verts": []}
+            ext = [virt] + ext if side == 0 else ext + [virt]
+        ext, err = scale_profile_runs(ext, width)
         if err:
             return err
+        lo = 1 if 0 in end_sides else 0
+        rings = ext[lo:lo + len(rings)]
     fset = set(faces)
     removed_verts = []
     if profile_segments is not None:
@@ -285,7 +399,7 @@ def revolution_rebuild(bm, faces, count, profile_segments=None, width=1.0):
     # caps: selected n-gons whose vertices are all on one ring
     ring_of0 = {v: id(ring) for ring in orig_rings for v in ring["verts"]}
     cap_ids = set()
-    for f in faces:
+    for f in core:
         if len(f.verts) >= 3 and len({ring_of0[v] for v in f.verts}) == 1:
             cap_ids.add(ring_of0[f.verts[0]])
     caps = {i for i, ring in enumerate(rings) if id(ring) in cap_ids}
@@ -304,6 +418,10 @@ def revolution_rebuild(bm, faces, count, profile_segments=None, width=1.0):
     step_old, step_new = TAU / len(pts), TAU / count
     delta = min(angs, key=abs)
     base = delta if abs(delta) <= step_old / 4 else delta - math.copysign(step_old / 2, delta) + step_new / 2
+    # a UV seam running along the profile (a meridian): a column stays on it at every count
+    seam = _seam_meridian(orig_rings, c, a, u, w, step_old)
+    if seam is not None:
+        base = seam
     targets = []
     for ring in rings:
         if ring["r"] == 0:
@@ -316,11 +434,22 @@ def revolution_rebuild(bm, faces, count, profile_segments=None, width=1.0):
                    if any(f not in fset for v in ring["verts"] for f in v.link_faces)}
     held = {v for i in chain_rings for v in rings[i]["verts"]}
     inner_edges = {e for f in faces for e in f.edges}
+    end_plans = []
+    for e, side in zip(ends, end_sides):
+        plan = _ragged_plan(e["loop"], fset, c, a, u, w, base, step_new, count)
+        if isinstance(plan, str):
+            return plan
+        plan["ring"] = 0 if side == 0 else len(rings) - 1
+        end_plans.append(plan)
 
     def do():
         bmesh.ops.delete(bm, geom=list(faces), context="FACES_ONLY")
         if removed_verts:
             bmesh.ops.delete(bm, geom=[v for v in removed_verts if v.is_valid], context="VERTS")
+        for plan in end_plans:
+            # the fans go (rebuilt on the new loop), then the loop's vertices nothing else holds
+            bmesh.ops.delete(bm, geom=[f for f in plan["fan_faces"] if f.is_valid], context="FACES_ONLY")
+            bmesh.ops.delete(bm, geom=[v for v in plan["free"] if v.is_valid], context="VERTS")
         # edges left without faces towards rings that are rebuilt: removed first, or every vertex
         # of a held ring would look joined to outside geometry in _resize_chain (its T vertices
         # where outside lines end could then be dissolved, tearing the outside faces)
@@ -363,24 +492,337 @@ def revolution_rebuild(bm, faces, count, profile_segments=None, width=1.0):
         for i in caps:
             if len(new_rings[i]) >= 3:
                 new_faces.append(bm.faces.new(new_rings[i]))
+        end_chains = []
+        for plan in end_plans:
+            faces_e, chain = _ragged_band(bm, plan, new_rings[plan["ring"]])
+            new_faces += faces_e
+            end_chains.append((plan, chain))
         bm.normal_update()
-        flip = []
-        for f in new_faces:
-            hit = ref_bvh.find_nearest(f.calc_center_median())
-            if hit[0] is not None and f.normal.dot(ref_normals[hit[2]]) < 0:
-                flip.append(f)
-        if flip:
-            bmesh.ops.reverse_faces(bm, faces=flip)
+        _orient(bm, new_faces, ref_bvh, ref_normals)
         for f in new_faces:
             f.material_index = mat
             f.smooth = smooth
             f.select = True
+        for plan, chain in end_chains:
+            if not _ragged_fans(bm, plan, chain):
+                return False
         return True
 
     ok, _ = guarded(bm, do)
     if not ok:
         return "This part is joined to the rest of the mesh in a way that can't be changed safely."
     return None
+
+
+def _seam_meridian(rings, c, a, u, w, step):
+    """Angle of the seam edges joining neighbouring rings at one angle (the most of them), or None."""
+    ring_of = {v: i for i, ring in enumerate(rings) for v in ring["verts"]}
+
+    def ang(v):
+        d = v.co - c
+        return math.atan2(d.dot(w), d.dot(u))
+    found = []
+    for i, ring in enumerate(rings):
+        for v in ring["verts"]:
+            for e in v.link_edges:
+                o = e.other_vert(v)
+                if e.seam and ring_of.get(o) == i + 1 and \
+                        abs(((ang(o) - ang(v) + math.pi) % TAU) - math.pi) < 0.25 * step:
+                    found.append(ang(v))
+    if not found:
+        return None
+    groups = []
+    for t in sorted(found):
+        for g in groups:
+            if abs(((t - g[0] + math.pi) % TAU) - math.pi) < 0.25 * step:
+                g.append(t)
+                break
+        else:
+            groups.append([t])
+    g = max(groups, key=len)
+    return g[0] + sum(((t - g[0] + math.pi) % TAU) - math.pi for t in g) / len(g)
+
+
+def _orient(bm, faces, bvh, normals):
+    """New faces turned the same way as their neighbours, then each joined piece as the old
+    surface (area-weighted vote: one face of a very coarse part can be nearest to another side)."""
+    fset = set(faces)
+    flip, seen = [], set()
+
+    def forward(f, a, b):
+        vs = list(f.verts)
+        i = vs.index(a)
+        return vs[(i + 1) % len(vs)] is b
+    for seed in faces:
+        if seed in seen:
+            continue
+        seen.add(seed)
+        rev, comp, stack = {seed: False}, [seed], [seed]
+        while stack:
+            f = stack.pop()
+            for e in f.edges:
+                for g in e.link_faces:
+                    if g is f or g not in fset or g in seen:
+                        continue
+                    a, b = e.verts
+                    rev[g] = rev[f] ^ (forward(f, a, b) == forward(g, a, b))
+                    seen.add(g)
+                    comp.append(g)
+                    stack.append(g)
+        vote = 0.0
+        for f in comp:
+            hit = bvh.find_nearest(f.calc_center_median())
+            if hit[0] is not None:
+                d = f.normal.dot(normals[hit[2]]) * f.calc_area()
+                vote += -d if rev[f] else d
+        flip += [f for f in comp if rev[f] != (vote < 0)]
+    if flip:
+        bmesh.ops.reverse_faces(bm, faces=flip)
+
+
+def _ragged_plan(loop, fset, c, a, u, w, base, step, count):
+    """How a ragged open end is rebuilt: its loop's vertices held by other geometry (an outside
+    face that isn't a fan triangle, an edge to elsewhere) stay; the others go and the new columns
+    end on the loop at their angle (height and radius taken along it). Fans from a few far-off
+    vertices (a plate triangulated from its corners) are rebuilt on the new vertices."""
+    n = len(loop)
+    lset = set(loop)
+
+    def ang(p):
+        d = p - c
+        return math.atan2(d.dot(w), d.dot(u))
+    t = [ang(loop[0].co)]
+    for i in range(1, n):
+        t.append(t[-1] + ((ang(loop[i].co) - ang(loop[i - 1].co) + math.pi) % TAU) - math.pi)
+    t.append(t[0] + TAU)
+    if any(t[i + 1] < t[i] - 0.02 for i in range(n)):
+        return "The open end of this part turns back on itself."
+    hr = []
+    for v in loop:
+        d = v.co - c
+        h = d.dot(a)
+        hr.append((h, (d - a * h).length))
+    hr.append(hr[0])
+    # fan triangles on the loop's edges: their apex is shared by several of them
+    cand = {}
+    for i in range(n):
+        e = edge_between(loop[i], loop[(i + 1) % n])
+        for f in (e.link_faces if e else ()):
+            if f not in fset and len(f.verts) == 3:
+                apex = [x for x in f.verts if x not in e.verts][0]
+                if apex not in lset:
+                    cand[i] = (apex, f)
+    uses = {}
+    for apex, _ in cand.values():
+        uses[apex] = uses.get(apex, 0) + 1
+    fans = {i: (apex, f.material_index, f.smooth, f.normal.copy())
+            for i, (apex, f) in cand.items() if uses[apex] >= 2}
+    fan_faces = {cand[i][1] for i in fans}
+    apexes = {x[0] for x in fans.values()}
+    hard = []
+    for i, v in enumerate(loop):
+        keep = any(f not in fset and f not in fan_faces for f in v.link_faces)
+        for e in v.link_edges:
+            if not keep and not any(f in fset for f in e.link_faces) and e.other_vert(v) not in apexes:
+                keep = True
+        hard.append(keep)
+    # the new columns' ends on the loop: s = position along it (edge index + fraction)
+    cols = []
+    for k in range(count):
+        th = t[0] + ((base + step * k - t[0]) % TAU)
+        i = next((j for j in range(n) if t[j] <= th <= t[j + 1] and t[j + 1] - t[j] > 1e-9), None)
+        if i is None:
+            return "The open end of this part can't be followed round."
+        f = (th - t[i]) / (t[i + 1] - t[i])
+        h = hr[i][0] + (hr[i + 1][0] - hr[i][0]) * f
+        r = hr[i][1] + (hr[i + 1][1] - hr[i][1]) * f
+        cols.append([i + f, th, c + a * h + r * (math.cos(th) * u + math.sin(th) * w), None])
+    # a held vertex close to a column (in angle) is that column's end
+    for k, col in enumerate(cols):
+        near = [i for i in range(n) if hard[i] and
+                abs(((t[i] - col[1] + math.pi) % TAU) - math.pi) < 0.35 * step and
+                min(range(count), key=lambda q: abs(((t[i] - cols[q][1] + math.pi) % TAU) - math.pi)) == k]
+        if near:
+            i = min(near, key=lambda i: (loop[i].co - col[2]).length)
+            col[0], col[3] = float(i), loop[i]
+    snapped = {col[3] for col in cols if col[3] is not None}
+    entries = [(col[0], k, col[3] if col[3] is not None else col[2]) for k, col in enumerate(cols)]
+    entries += [(float(i), None, loop[i]) for i in range(n) if hard[i] and loop[i] not in snapped]
+    entries.sort(key=lambda x: x[0])
+    return dict(entries=entries, fans=fans, n=n, t=t, step=step, fan_faces=fan_faces, frame=(c, a, u, w),
+                free=[v for i, v in enumerate(loop) if not hard[i]],
+                held=[v for i, v in enumerate(loop) if hard[i]])
+
+
+def _ragged_band(bm, plan, top):
+    """Faces from the end ring (top, the new columns) to the ragged loop. Returns (faces, chain);
+    chain: the loop's new vertices with their positions s along the old loop."""
+    entries = plan["entries"]
+    chain, col_at = [], {}
+    for s, k, x in entries:
+        v = x if hasattr(x, "co") else bm.verts.new(x)
+        chain.append((s, v))
+        if k is not None:
+            col_at[k] = len(chain) - 1
+    m, count = len(chain), len(top)
+    polys = []
+    for k in range(count):
+        k1 = (k + 1) % count
+        j0, j1 = col_at[k], col_at[k1]
+        pts = [chain[j0][1]]
+        j = j0
+        while j != j1:
+            j = (j + 1) % m
+            pts.append(chain[j][1])
+        # the held vertices between two columns: fans of triangles from each column's top, the
+        # first way round whose faces are all convex once unrolled (a step below a column)
+        A, B = top[k], top[k1]
+        polys += _gap_faces(plan, A, B, pts)
+    # a triangle along a straight line (a step right below a column) joins its neighbour
+    polys = _merge_slivers(polys)
+    faces = []
+    for vs in polys:
+        f = bm.faces.get(vs)
+        faces.append(f if f is not None else bm.faces.new(vs))
+    return faces, chain
+
+
+def _gap_faces(plan, A, B, pts):
+    """Faces between two columns' tops A, B and the loop's vertices pts (from A's end to B's)."""
+    m = len(pts) - 2
+    if m == 0:
+        return [[A, B, pts[1], pts[0]]]
+    c, a, u, w = plan["frame"]
+    d0 = A.co - c
+    t0 = math.atan2(d0.dot(w), d0.dot(u))
+    R = (d0 - a * d0.dot(a)).length
+
+    def flat(v):
+        d = v.co - c
+        t = ((math.atan2(d.dot(w), d.dot(u)) - t0 + math.pi) % TAU) - math.pi
+        return (t * R, d.dot(a))
+
+    def signed(P):
+        n = len(P)
+        return sum(P[i][0] * P[(i + 1) % n][1] - P[(i + 1) % n][0] * P[i][1] for i in range(n))
+    # every face turns the same way as the whole gap (else two of them overlap)
+    whole = signed([flat(v) for v in [A, B] + pts[::-1]])
+
+    def convex(poly):
+        P = [flat(v) for v in poly]
+        n = len(P)
+        area = signed(P)
+        if abs(area) < 1e-18 or area * whole < 0:
+            return False
+        for i in range(n):
+            (x0, y0), (x1, y1), (x2, y2) = P[i - 1], P[i], P[(i + 1) % n]
+            cr = (x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1)
+            if cr * area < -1e-9 * abs(area):
+                return False
+        return True
+
+    def build(j, quad):
+        out = [[A, pts[i + 1], pts[i]] for i in range(j)]
+        if quad:
+            out.append([A, B, pts[j + 1], pts[j]])
+            out += [[B, pts[i + 1], pts[i]] for i in range(j + 1, m + 1)]
+        else:
+            out.append([A, B, pts[j]])
+            out += [[B, pts[i + 1], pts[i]] for i in range(j, m + 1)]
+        return out
+    def merged(faces):
+        # neighbouring triangles joined into quads where they stay convex
+        out = [list(p) for p in faces]
+        i = 0
+        while i < len(out) - 1:
+            p, q = out[i], out[i + 1]
+            if len(p) + len(q) == 6:
+                shared = [v for v in p if v in q]
+                if len(shared) == 2:
+                    a0 = next(v for v in p if v not in q)
+                    k = p.index(a0)
+                    # p = a0, x, y with (x, y) shared; q holds y, x in reverse: insert q's other vertex
+                    x, y = p[(k + 1) % 3], p[(k + 2) % 3]
+                    b0 = next(v for v in q if v not in p)
+                    cand = [a0, x, b0, y]
+                    if convex(cand):
+                        out[i:i + 2] = [cand]
+                        continue
+            i += 1
+        return out
+    near = sum(1 for v in pts[1:-1] if (v.co - A.co).length <= (v.co - B.co).length)
+    for quad in (True, False):
+        for j in sorted(range(m + 1 if quad else m + 2), key=lambda j: abs(j - near)):
+            faces = build(j, quad)
+            if all(convex(p) for p in faces):
+                return merged(faces)
+    return build(near, True)
+
+
+def _merge_slivers(polys, min_sin=math.sin(math.radians(2))):
+    out = [list(p) for p in polys]
+    changed = True
+    while changed:
+        changed = False
+        for p in out:
+            if len(p) != 3:
+                continue
+            x, y, z = (q.co for q in p)
+            e = [(y - x), (z - y), (x - z)]
+            longest = max(range(3), key=lambda i: e[i].length)
+            l1, l2 = e[(longest + 1) % 3], e[(longest + 2) % 3]
+            if l1.length < 1e-12 or l2.length < 1e-12 or l1.cross(l2).length > min_sin * l1.length * l2.length:
+                continue
+            ea, eb = p[longest], p[(longest + 1) % 3]
+            other = next((q for q in out if q is not p and any(
+                {q[i], q[(i + 1) % len(q)]} == {ea, eb} for i in range(len(q)))), None)
+            if other is None:
+                continue
+            apex = p[(longest + 2) % 3]
+            i = next(i for i in range(len(other)) if {other[i], other[(i + 1) % len(other)]} == {ea, eb})
+            other.insert(i + 1, apex)
+            out.remove(p)
+            changed = True
+            break
+    return out
+
+
+def _ragged_fans(bm, plan, chain):
+    """The fan triangles under the loop's new edges, each to the apex of the old edge it lies on."""
+    n, fans = plan["n"], plan["fans"]
+    m = len(chain)
+    id_layer = bm.edges.layers.int.get(E_ID)
+    for j in range(m):
+        (s0, p), (s1, q) = chain[j], chain[(j + 1) % m]
+        if s1 <= s0:
+            s1 += n
+        seg = int(math.floor((s0 + s1) / 2)) % n
+        if seg not in fans:
+            continue
+        apex, mat, smooth, nrm = fans[seg]
+        e = edge_between(p, q)
+        if e is not None and len(e.link_faces) >= 2:
+            continue        # still there (both its vertices are held)
+        if not apex.is_valid:
+            return False
+        f = bm.faces.new([p, q, apex])
+        if id_layer is not None:
+            # the fan's edges from its apex lie almost along the plate's marked outline (the
+            # edges to the held vertices): the Keeper would mark them; they stay unmarked
+            for e in f.edges:
+                if apex in e.verts and e[id_layer] == 0:
+                    e[id_layer] = -1
+        f.normal_update()
+        if f.normal.dot(nrm) < 0:
+            f.normal_flip()
+        f.material_index = mat
+        f.smooth = smooth
+        f.select = False
+    # old edges of the loop no face uses any more
+    for v in plan["held"]:
+        for e in [e for e in v.link_edges if not e.link_faces]:
+            bm.edges.remove(e)
+    return True
 
 
 def revolution_count(bm, faces):

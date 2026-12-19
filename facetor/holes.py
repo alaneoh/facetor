@@ -607,8 +607,10 @@ def wall_recut(bm, faces, frame, width, sides=None):
         dg = bpy.context.evaluated_depsgraph_get()
         dg.update()
         result = bpy.data.meshes.new_from_object(oa.evaluated_get(dg), depsgraph=dg)
+        mode = set(bm.select_mode)
         bm.clear()
         bm.from_mesh(result)
+        bm.select_mode = mode       # from_mesh clears it (the header's mode then shows nothing)
     finally:
         bpy.data.objects.remove(oa)
         bpy.data.objects.remove(ob)

@@ -176,12 +176,19 @@ _GRID_REASONS = ("quad patch", "Unexpected topology", "No round face found", "is
 
 
 def refusal(sel, reason):
-    """The message when no mode takes the selection: what to select instead, the reason after
-    it (for bug reports). Flat faces selected with the curved ones are the usual slip."""
+    """The message when no mode takes the selection: what to select instead, then the reason as
+    a second sentence (for bug reports). Flat faces selected with the curved ones are the usual
+    slip."""
     reason = (reason or "").rstrip(".")
+    S = set(sel)
+    # fan triangles (a cap, a flat face of a CAD export) don't count: their centre has many edges
+    tris = sum(1 for f in S if len(f.verts) == 3 and all(len(v.link_edges) <= 8 for v in f.verts))
+    if len(S) >= 8 and tris > 0.5 * len(S):
+        # a triangulated export: a bevelled box made of triangles came back whole once its
+        # triangles were joined into quads. The usual reason would only confuse here.
+        return "Most of the selection is triangles: join them into quads first with Triangles to Quads."
     if reason and not any(k in reason for k in _GRID_REASONS):
         return reason + "."
-    S = set(sel)
     regions = flat_regions(S)
     hint = None
     if len(regions) >= 3:
@@ -192,12 +199,11 @@ def refusal(sel, reason):
                  (len(reg) >= 4 or any(len(f.verts) > 4 for f in reg)) for f in reg}
         if flats and len(flats) < len(S) and any(
                 g in S and g not in flats for f in flats for e in f.edges for g in e.link_faces):
-            hint = ("Flat faces are selected with the rounded part: select only its curved faces "
-                    "(fillet, cylinder side), the flat faces around adapt")
+            hint = ("Flat faces are selected with the rounded part: select only its curved faces, "
+                    "the flat faces around adapt")
     if hint is None:
-        hint = ("This isn't a part Facetor can read: select only the curved faces of one round part "
-                "(fillet, bevel, cylinder side, dome), or the edge loop of a hole")
+        hint = ("This isn't a part Facetor can read: select only the curved faces of one round part, "
+                "like a fillet, a bevel, a cylinder side or a dome, or the edge loop of a hole")
     if not reason:
         return hint + "."
-    reason = reason[0].lower() + reason[1:].replace(" (", ", ").replace(")", "")
-    return "%s (%s)." % (hint, reason)
+    return "%s. %s." % (hint, reason[0].upper() + reason[1:])

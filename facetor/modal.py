@@ -37,7 +37,7 @@ from .core import (
 )
 from .dome import dome_cut_counts, dome_cut_rebuild, dome_cut_setup, dome_cut_split
 from .grid import (
-    _subgrid, collapse_tiny_edges, collapse_to_corners, execute_plan, extend_t_columns, merge_caps,
+    _subgrid, collapse_ring, collapse_tiny_edges, collapse_to_corners, execute_plan, extend_t_columns, merge_caps,
     plan_grid, resample_bands, tiny_edges,
 )
 from .holes import (_cutter_sides, hole_rebuild, recut_ok, selected_loops, tube_loop, wall_frame, wall_radius,
@@ -298,32 +298,31 @@ def _grid_ok(bm, grids, errors, segments, op):
 
 
 class MESH_OT_facetor(bpy.types.Operator):
-    """Change the number of segments of a cylinder, pipe, bevel, fillet or hole while keeping its silhouette.
-Select its faces, the edge loop of a hole, or the edges of a rounded corner on a flat face. Use the mouse wheel to adjust"""
+    """Change the number of segments of a cylinder, bevel, fillet or hole while keeping its silhouette"""
     bl_idname = "mesh.facetor"
     bl_label = "Facetor"
     bl_options = {"REGISTER", "UNDO"}
 
     segments: bpy.props.IntProperty(name="Segments", default=8, min=1, max=1024,
-                                    description="New number of segments (sides of a cylinder, segments of a bevel)")
+                                    description="New number of segments: the sides of a cylinder or the segments of a bevel")
     swap: bpy.props.BoolProperty(name="Swap Direction", default=False, options={"SKIP_SAVE"},
-                                 description="Resample the other direction of the face grid")
+                                 description="Change the other direction: the segments of a bevel instead of its sides, or the reverse")
     shape: bpy.props.EnumProperty(name="Profile Type", default="KEEP", items=[
-        ("KEEP", "Keep Silhouette", "Follow the existing shape (arc, circle or smooth curve)"),
-        ("ROUND", "Round", "Rebuild a round bevel from its corner (also turns chamfers into round bevels)"),
-        ("CUSTOM", "Custom Profile", "Use the bevel tool's custom profile"),
+        ("KEEP", "Keep Silhouette", "Follow the existing shape: an arc, a circle or a smooth curve"),
+        ("ROUND", "Round", "Rebuild a round bevel from its corner, also from a chamfer"),
+        ("CUSTOM", "Custom Profile", "Use the Bevel tool's custom profile"),
     ], options={"SKIP_SAVE"})
     profile_shape: bpy.props.FloatProperty(name="Shape", default=0.5, min=0.0, max=1.0, options={"SKIP_SAVE"},
-                                           description="Round shape: 0.25 = straight, 0.5 = circle, 1 = square corner, below 0.25 = concave, 0 = square inward")
+                                           description="Shape of the profile: 0.5 is round, 1 a square corner, 0.25 straight and 0 square inward")
     width: bpy.props.FloatProperty(name="Width", default=1.0, min=0.0, soft_max=3.0, options={"SKIP_SAVE"},
-                                   description="Bevel width, relative to the current one (1 = unchanged, "
-                                               "0 = merged back into a sharp edge)")
+                                   description="Width of the bevel compared to the current one: 1 keeps it, "
+                                               "0 turns it back into a sharp edge")
     triangulate: bpy.props.BoolProperty(name="Triangulate N-gons", default=False,
-                                        description="Triangulate the faces of more than 4 sides that the change "
-                                                    "leaves (around a hole, on a cap, on the walls of a recess)")
+                                        description="Triangulate the faces with more than 4 sides left by the change, "
+                                                    "around a hole or on a cap")
     segments_other: bpy.props.IntProperty(name="Other Direction", default=0, min=0, max=1024, options={"SKIP_SAVE"},
-                                          description="Number of segments in the other direction of the part "
-                                                      "(the one S switches to), changed after the first one")
+                                          description="Number of segments in the other direction of the part, "
+                                                      "the one S switches to")
     info: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     # counts the part had before the change (-1: unknown): a direction whose value didn't change
     # is left alone when the panel runs the operator again
@@ -1585,6 +1584,14 @@ Select its faces, the edge loop of a hole, or the edges of a rounded corner on a
 
             def collapse():
                 for g, dirn in grids:
+                    # a ring with fillets both ways, like a box bevelled in two passes
+                    err, pts = collapse_ring(bm, g)
+                    if err or pts is not None:
+                        if err:
+                            infos.append(err)
+                            return False
+                        corner_verts.extend(pts)
+                        continue
                     for band in resample_bands(g, dirn):
                         gg = g if band is None else _subgrid(g, dirn, band[0], band[1])
                         err, pts = collapse_to_corners(bm, gg, dirn)

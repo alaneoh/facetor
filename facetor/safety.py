@@ -55,8 +55,10 @@ def _boundary_edges(bm):
 def _restore(bm, snap):
     me = bpy.data.meshes.new("_facetor_tmp")
     snap.to_mesh(me)
+    mode = set(bm.select_mode)
     bm.clear()
     bm.from_mesh(me)
+    bm.select_mode = mode       # from_mesh clears it (the header's mode then shows nothing)
     bpy.data.meshes.remove(me)
 
 

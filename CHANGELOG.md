@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.1.1 – 2026-12-19
+
+### New
+- Direction Line Size in the add-on's preferences: the size of the line and
+  arrows drawn while you scroll.
+
+### Fixed and improved
+- A round part whose open end isn't a flat ring, like a boss whose wall stops
+  on a step or is cut at an angle, is changed as a whole: the columns end on
+  that edge, the vertices other faces hold stay, and the fans of triangles
+  around it follow. It used to keep every vertex of that edge, leaving fans of
+  thin triangles in the wall.
+- A part of revolution with a UV seam along its profile keeps a column on that
+  seam at every count. The columns used to turn with the count and the seam
+  was lost.
+- The direction line and its arrows follow only the Resolution Scale. The Line
+  Width setting and the Resolution Scale were counted twice and made them up
+  to 6 times too wide at Thick. They are also hidden with the Viewport
+  Overlays.
+- The mesh's select mode is kept. A change that had to try another way, or
+  Esc, could leave the mesh without any.
+- A box bevelled in two passes, its vertical edges first and then the top and
+  bottom loops, goes back to a sharp box at once with a width of 0, whether
+  its flat faces are selected or not. It took two steps. A new count changes
+  its top and bottom fillets and keeps the straight wall between them, where
+  the whole side used to be resampled as one curve.
+- A selection made mostly of triangles is refused with a hint: join them into
+  quads first with Triangles to Quads.
+- Clearer tooltips and refusal messages.
+
 ## 1.1.0 – 2026-12-02
 
 ### New

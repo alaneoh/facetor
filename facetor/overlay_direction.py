@@ -228,7 +228,7 @@ def _revolution_chains(bm, swap, axis=None):
             return []
         a, c = axis
         res = (a, c, _rings_on_axis(ordered({v for f in sel for v in f.verts}), a, c))
-    a, c, rings = res
+    a, c, rings = res[:3]
     real = [r for r in rings if r["r"] > 0 and len(r["verts"]) >= 3]
     if not real:
         return []
@@ -405,7 +405,7 @@ def _axis_of(bm, faces):
     try:
         res, err = revolution_rings(bm, faces)
         if not err and res:
-            a, c, _ = res
+            a, c = res[:2]
             return c, a
     except Exception:
         pass
@@ -624,6 +624,15 @@ def _viewer(rv):
     return lambda p: back
 
 
+def _line_size():
+    """The Direction Line Size of the add-on preferences (1 when not installed as an add-on)."""
+    try:
+        addon = bpy.context.preferences.addons.get(__package__)
+        return min(max(float(addon.preferences.line_size), 0.25), 3.0) if addon else 1.0
+    except Exception:
+        return 1.0
+
+
 def _draw(st):
     try:
         st.op.bl_idname          # the operator ended without removing this (error): stop drawing
@@ -639,9 +648,14 @@ def _draw(st):
         rv, region = bpy.context.region_data, bpy.context.region
         if rv is None or region is None:
             return
+        sd = bpy.context.space_data
+        if sd is not None and not getattr(sd.overlay, "show_overlays", True):
+            return              # Viewport Overlays off (Shift+Alt+Z): hidden like Blender's own
         sh = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
-        system = bpy.context.preferences.system
-        ui = system.pixel_size * system.ui_scale
+        # Resolution Scale (and the screen's DPI) only: pixel_size / ui_line_width already hold
+        # the Resolution Scale plus the Line Width setting (Thick: +1 px), so multiplying them
+        # by ui_scale made the lines 6x wider at Thick and scale 2 instead of 2x
+        ui = max(bpy.context.preferences.system.ui_scale, 0.5) * _line_size()
         view = _viewer(rv)
         key = (tuple(round(x, 3) for row in rv.perspective_matrix for x in row), region.width, region.height)
         if st.dirty or st.batches is None:

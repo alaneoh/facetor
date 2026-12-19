@@ -1,4 +1,4 @@
-# Facetor – User guide (version 1.1.0)
+# Facetor – User guide (version 1.1.1)
 
 Blender add-on that changes the number of segments of a round shape while
 keeping its silhouette: sides of a cylinder or a hole, segments of a bevel
@@ -12,7 +12,7 @@ Edit > Preferences > Get Extensions, search for **Facetor**, click Install.
 
 **From a file:**
 1. Edit > Preferences > Get Extensions > arrow at the top right > Install from Disk.
-2. Pick `facetor-1.1.0.zip`. You can also drag the .zip into Blender.
+2. Pick `facetor-1.1.1.zip`. You can also drag the .zip into Blender.
 
 If an older version is installed, remove it and restart Blender first,
 otherwise both fight over Alt+B.
@@ -67,7 +67,8 @@ expected). To change it: Bevel tool > Profile Type Custom.
 
 **What is being changed.** While Alt+B runs, a line is drawn on the part along
 the direction you change, with a mark on each segment: yellow for the first
-direction, cyan after S. The header shows the values (segments, the part's
+direction, cyan after S. It is hidden with the Viewport Overlays, and its size
+is set by Direction Line Size in the add-on's preferences. The header shows the values (segments, the part's
 count before the change, profile type, width, shape).
 
 **Going back and forth with S.** Each direction keeps what you set in it
