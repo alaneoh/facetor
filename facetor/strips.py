@@ -256,7 +256,7 @@ def strip_ends(faces, first=None):
             B = [B[0]] + B[1:][::-1]
         return dict(closed=True, A=A, B=B, S1=None, S2=None), None
     if len(loops) != 1:
-        return None, "The selection must be one strip (one outline) or one ring (two outlines)."
+        return None, "The selection must be one strip with one outline, or one ring with two outlines."
     loop = loops[0]
     runs = sorted(_straight_runs(loop), key=lambda r: -r[2])
     if len(runs) < 4:
@@ -265,7 +265,7 @@ def strip_ends(faces, first=None):
     d1 = (loop[r1[1]].co - loop[r1[0]].co)
     d2 = (loop[r2[1]].co - loop[r2[0]].co)
     if d1.length < 1e-12 or d2.length < 1e-12 or abs(d1.normalized().dot(d2.normalized())) < 0.98:
-        return None, "The strip's two long sides aren't parallel (not an extrusion)."
+        return None, "The strip's two long sides aren't parallel. It isn't an extrusion."
     # sides S1 = r1 (i..j), S2 = r2 (k..l); A = j..k, B = l..i
     i, j = r1[0], r1[1]
     k, l = r2[0], r2[1]
@@ -297,8 +297,8 @@ def _ruled_ok(Apts, Bpts, closed, test_pts, tol):
     return True
 
 
-STRIP_NOT_RULED = "This strip isn't straight between its two ends (not an extrusion): it can't be rebuilt this way."
-STRIPS_TOUCH = "These strips touch each other at a corner: change them one at a time."
+STRIP_NOT_RULED = "This strip isn't straight between its two ends. Only an extrusion can be rebuilt this way."
+STRIPS_TOUCH = "Change these strips one at a time. They touch each other at a corner."
 
 
 def strip_check(faces, first=None):

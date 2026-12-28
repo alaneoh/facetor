@@ -26,6 +26,7 @@ import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from .memo import cached
 from .core import TAU, edge_between, keep_open, ordered
 from .revolution import profile_runs, revolution_cut_count, revolution_cut_rings
 from .safety import _restore, guarded
@@ -183,7 +184,7 @@ def _pocket_outline(comp, surface, axis):
     if len(loop) != len(adj):
         return None, "This recess isn't a simple pocket."
     N = np.array([tuple(f.normal) for f in comp])
-    _, sv, vt = np.linalg.svd(N, full_matrices=True)
+    _, sv, vt = np.linalg.svd(N, full_matrices=len(N) < 3)
     d = Vector(tuple(vt[2])).normalized()
     if len(sv) < 3 or sv[2] > 0.1 * sv[0]:
         d = axis.normalized()
@@ -212,6 +213,7 @@ def revolution_clip_setup(bm, faces, profile_segments=None):
     return _CLIP_CACHE[key]
 
 
+@cached
 def _revolution_clip_setup(bm, faces, profile_segments=None):
     res = _clip_setup(bm, faces, profile_segments, False)
     if res[1] is not None:
@@ -295,7 +297,7 @@ def _clip_setup(bm, faces, profile_segments, floor):
     else:
         ends = [i for i, n in adj.items() if len(n) <= 1]
         if not ends:
-            return None, "Closed profile (torus): not supported."
+            return None, "A closed profile like a torus isn't supported."
         order, prev = [ends[0]], None
         while True:
             nxt = [j for j in adj[order[-1]] if j != prev and j not in order]
@@ -559,7 +561,8 @@ def revolution_clip_count(bm, faces):
     rings = res["data"]["rings"]
     wv = {v for f in res["walls"] for v in f.verts}
     sizes = [len(rings[i]["verts"]) for i in res["order"] if not any(v in wv for v in rings[i]["verts"])]
-    return max(sizes) if sizes else None
+    # the commonest: a ring where the detail ends has its vertices too
+    return max(set(sizes), key=lambda n: (sizes.count(n), n)) if sizes else None
 
 
 RECESS_KEY = "facetor_recess"
@@ -628,14 +631,15 @@ def _folds(bm):
     return n
 
 
-def revolution_clip_rebuild(bm, faces, count, profile_segments=None):
+def revolution_clip_rebuild(bm, faces, count, profile_segments=None, rebuild=None):
     """Rebuild a part of revolution with a recess. Under 8 sides the polygon's corners can run
-    into the recess: a count that folds or flips faces is refused (the next one may work)."""
+    into the recess: a count that folds or flips faces is refused (the next one may work).
+    rebuild: the function doing the change once the walls are joined (default: the old one)."""
     if count >= 8:
-        return _revolution_clip_walls(bm, faces, count, profile_segments)
+        return _revolution_clip_walls(bm, faces, count, profile_segments, rebuild)
     before = _folds(bm)
     snap = bm.copy()
-    err = _revolution_clip_walls(bm, faces, count, profile_segments)
+    err = _revolution_clip_walls(bm, faces, count, profile_segments, rebuild)
     if not err:
         bm.normal_update()
         if _CLIP_CACHE is not None:
@@ -652,13 +656,14 @@ def revolution_clip_rebuild(bm, faces, count, profile_segments=None):
     return err
 
 
-def _revolution_clip_walls(bm, faces, count, profile_segments=None):
+def _revolution_clip_walls(bm, faces, count, profile_segments=None, rebuild=None):
     """Flat walls made of several faces are joined into one face first (undone if the rebuild
     fails)."""
+    rebuild = rebuild or _revolution_clip_rebuild
     S, err = revolution_clip_setup(bm, faces, profile_segments)
     groups = _wall_groups(S) if not err else []
     if not groups:
-        return _revolution_clip_rebuild(bm, faces, count, profile_segments)
+        return rebuild(bm, faces, count, profile_segments)
     if _CLIP_CACHE is not None:
         _CLIP_CACHE.clear()
     snap = bm.copy()
@@ -666,7 +671,7 @@ def _revolution_clip_walls(bm, faces, count, profile_segments=None):
     for grp in groups:
         res = bmesh.ops.dissolve_faces(bm, faces=grp)
         keep += res["region"]
-    err = _revolution_clip_rebuild(bm, [f for f in keep if f.is_valid], count, profile_segments)
+    err = rebuild(bm, [f for f in keep if f.is_valid], count, profile_segments)
     if err:
         _restore(bm, snap)
     snap.free()

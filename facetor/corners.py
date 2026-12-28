@@ -31,9 +31,11 @@ import numpy as np
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from .memo import cached
 from .core import (_face_components, auto_direction, bevel_corner, edge_between, extract_grid,
                    flat_regions, grid_profiles, ordered, profile_exponent, quad_components)
-from .grid import _corner_ok, execute_plan, plan_grid
+from .engine_grid import grid_build, grid_plan
+from .grid import _corner_ok
 
 
 def has_bevel_poles(faces):
@@ -71,6 +73,7 @@ def _looks_like_network(S):
     return 0
 
 
+@cached
 def network_first(faces):
     """The faces are a fillet network (bevel_network finds it whole): it goes before the
     revolution and grid modes, which take parts of it otherwise: a cube chamfered on all its
@@ -82,6 +85,7 @@ def network_first(faces):
 
 
 
+@cached
 def network_without_flats(faces):
     """A whole bevelled box selected, its flat faces with it: (network, flat faces) when the
     selection less its large flat regions is a fillet network (the flats stay as they are),
@@ -205,14 +209,14 @@ def _bevel_network(S, faces):
     corner_data = []
     for comp in _face_components(ordered(corners)):
         if any(e in border_set for f in comp for e in f.edges):
-            return None, ("A corner joins a fillet that isn't selected: select every fillet around "
-                          "the corners too.")
+            return None, ("Select every fillet around the corners too. "
+                          "A corner joins a fillet that isn't selected.")
         pts = {v for f in comp for v in f.verts if v in border_verts}
         k = len(pts)
         if k < 2:
-            return None, "This corner isn't made like Blender's Bevel: it can't be rebuilt."
+            return None, "This corner can't be rebuilt. It isn't made like Blender's Bevel."
         if equal and k >= 3 and len(comp) != k * m * m + (k * m + 1 if n % 2 else 0):
-            return None, "This corner isn't made like Blender's Bevel: it can't be rebuilt."
+            return None, "This corner can't be rebuilt. It isn't made like Blender's Bevel."
         pts = ordered(pts)
         corner_data.append({"faces": comp, "points": [v.co.copy() for v in pts], "pverts": pts,
                             "material": comp[0].material_index, "smooth": comp[0].smooth})
@@ -442,12 +446,12 @@ def network_rebuild(bm, net, count, op, ctx_profile):
 
     plans = []
     for g, d in net["strips"]:
-        err, plan = plan_grid(bm, g, d, count, op, ctx_profile)
+        err, plan = grid_plan(bm, g, d, count, op, ctx_profile)
         if err:
             return err
         plans.append(plan)
     for plan in plans:
-        execute_plan(bm, plan)
+        grid_build(bm, plan)
     net["plans"] = plans             # the fillets' new profiles (overlay)
 
     ends = []
@@ -459,7 +463,7 @@ def network_rebuild(bm, net, count, op, ctx_profile):
     tol = 1e-4 * size
     out_faces = []
     square_in = q is not None and op.profile_shape < SQUARE_IN
-    welds, tris = set(), []
+    welds, tris = {}, []
     for c in net["corners"]:
         pts = c["points"]
 
@@ -506,7 +510,7 @@ def network_rebuild(bm, net, count, op, ctx_profile):
             # the fillets' end profiles go through the corner's inner point (even count) or cut
             # it with their middle segment (odd): their halves lie on the same three lines,
             # welded below; odd, the three middle segments leave a triangle, filled
-            welds.update(v for x in ring for v in x)
+            welds.update((v, None) for x in ring for v in x)
             if count % 2:
                 m = count // 2
                 tris.append(([x[m].co.copy() for x in ring], c["apex"], c["material"], c["smooth"]))
@@ -699,10 +703,11 @@ def network_collapse(bm, net):
     if err:
         return err + " It can't be merged.", None
     points = list(target.values())
+    verts = ordered(target)     # (before they move onto each other)
     for v, p in target.items():
         v.co = p
     size = max(((p - points[0]).length for p in points), default=1.0) or 1.0
-    bmesh.ops.remove_doubles(bm, verts=list(target), dist=1e-6 * size)
+    bmesh.ops.remove_doubles(bm, verts=verts, dist=1e-6 * size)
     return None, sorted({p.freeze() for p in target.values()}, key=tuple)
 
 

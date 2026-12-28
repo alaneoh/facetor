@@ -23,6 +23,7 @@
 
 
 import math
+from collections import Counter
 
 import bmesh
 import bpy
@@ -31,10 +32,10 @@ import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
-from .core import _projected_circle, anchored_base, edge_between, hole_frame, hole_points, ordered, radial_scaler
+from .core import _projected_circle, anchored_base, edge_between, extract_grid, hole_frame, hole_points, ordered, radial_scaler
 from .grid import _free_flat_side, _resize_chain
 from .safety import _restore, guarded
-from .strips import strip_rebuild
+from .strips import selection_boundary, strip_rebuild
 
 
 # ---------------------------------------------------------------------------
@@ -75,20 +76,27 @@ def hole_wall(bm, loop, frame):
     def on_cyl(v):
         d = v.co - c
         return abs((d - axis * d.dot(axis)).length - r) < tol
+
+    def of_wall(f):
+        # (the faces that close the hole have their vertices on it too; a vertex in the middle of a
+        # straight edge, where a line of the faces around ends, isn't a side of the hole)
+        if abs(f.normal.dot(axis)) > 0.7:
+            return False
+        return all(on_cyl(l.vert) or l.calc_angle() > math.radians(179.5) for l in f.loops)
     lset = set(loop)
     start = set()
     for i, v in enumerate(loop):
         e = edge_between(v, loop[(i + 1) % len(loop)])
         if e:
             for f in e.link_faces:
-                if all(on_cyl(x) for x in f.verts) and any(x not in lset for x in f.verts):
+                if of_wall(f) and any(x not in lset for x in f.verts):
                     start.add(f)
     wall, stack = set(start), list(start)
     while stack:
         f = stack.pop()
         for e in f.edges:
             for g in e.link_faces:
-                if g not in wall and all(on_cyl(x) for x in g.verts):
+                if g not in wall and of_wall(g):
                     wall.add(g)
                     stack.append(g)
     return ordered(wall)
@@ -115,16 +123,32 @@ def tube_loop(bm, loop, frame=None):
     for i, v in enumerate(loop):
         e = edge_between(v, loop[(i + 1) % len(loop)])
         if e is None or len(e.link_faces) != 2 or \
-                not all(all(on_cyl(x) for x in f.verts) for f in e.link_faces):
-            return False
+                not all(abs(f.normal.dot(axis)) < 0.7 and all(on_cyl(x) for x in f.verts) for f in e.link_faces):
+            return False        # (the flat face that closes a hole has its vertices on it too)
     return True
+
+
+def _smaller_inside(around, own, frame, width):
+    """(vertices of the faces around a round wall nearer its axis than the wall, like the bore under
+    the step of a counterbore, error when that width takes the wall onto them)."""
+    axis, c, r, _, _ = frame
+
+    def far(v):
+        d = v.co - c
+        return (d - axis * d.dot(axis)).length
+    inner = {v for f in around for v in f.verts if v not in own and far(v) < 0.999 * r}
+    least = max(map(far, inner), default=0.0)
+    if width < 1.0 and r * width < 1.02 * least:
+        return inner, ("This width makes the wall reach the smaller one inside it. The smallest width here is %.2f."
+                       % min(1.0, math.ceil(102 * least / r) / 100))
+    return inner, None
 
 
 def _hole_width(bm, loops, wall, frame, width):
     """(point -> point scaling the hole's radius, None) or (None, error). The new outline slides
     onto the faces around it; it must stay inside the first ring of vertices around the hole."""
     if width < 1e-4:
-        return None, "A hole can't be merged (width 0): use a width above 0."
+        return None, "Use a width above 0. A hole can't be merged."
     axis, c, r, _, _ = frame
     inside = {v for loop in loops for v in loop} | {v for f in wall for v in f.verts}
     wset = set(wall)
@@ -140,11 +164,16 @@ def _hole_width(bm, loops, wall, frame, width):
         ab = b - a
         t = 0.0 if ab.length < 1e-12 else max(0.0, min(1.0, -a.dot(ab) / ab.dot(ab)))
         return (a + ab * t).length
+    # the faces around go outward, or inward like the step of a counterbore, down to its bore
+    inner, err = _smaller_inside(around, inside, frame, width)
+    if err:
+        return None, err
+    inside |= inner
     out = [seg_dist(l.vert.co, l.link_loop_next.vert.co) for f in around for l in f.loops
            if l.vert not in inside and l.link_loop_next.vert not in inside]
     out += [flat(v.co).length for f in around for v in f.verts if v not in inside]
     if width > 1.0 and out and r * width > 0.98 * min(out):
-        return None, ("This width makes the hole reach the edges around it (at most %.2f here)."
+        return None, ("This width makes the hole reach the edges around it. The most here is %.2f."
                       % max(1.0, 0.98 * min(out) / r))
     vmap, coords, polys = {}, [], []
     for f in around:
@@ -165,10 +194,9 @@ def hole_rebuild(bm, loop, count, width=1.0):
     pts = [v.co.copy() for v in loop]
     frame = hole_frame(pts)
     if frame is None:
-        return "This loop isn't round (seen from any direction)."
+        return "This loop can't be read as a hole. It isn't round seen from any direction."
     if tube_loop(bm, loop, frame):
-        return ("This edge loop goes around a tube, not a hole: select the tube's faces, or one "
-                "edge chain along it.")
+        return "Select the tube's faces. This edge loop goes around a tube, not a hole."
     wall = hole_wall(bm, loop, frame)
     scale = None
     if abs(width - 1.0) > 1e-6:
@@ -332,8 +360,8 @@ def _wall_targets(faces, frame, width):
             n = planes[0]
             na = n.dot(axis)
             if abs(na) < 0.1:
-                return None, ("This wall goes on in faces that aren't selected (or meets a flat "
-                              "side along its axis): select the whole round wall.")
+                return None, ("Select the whole round wall. This one goes on in faces that "
+                              "aren't selected, or meets a flat side along its axis.")
             new[v] = q + axis * (n.dot(v.co - q) / na)
             continue
         n1, n2 = min(((a, b) for i, a in enumerate(planes) for b in planes[i + 1:]),
@@ -368,7 +396,12 @@ def wall_radius(bm, faces, frame, width, recut=True):
     changed). Out of the sliding range the hole is cut again (`recut`: the faces are then new
     ones); if it can't be, the error gives the widths this wall can take."""
     if width < 1e-4:
-        return "A wall's radius can't be 0: use a width above 0."
+        return "Use a width above 0. A wall's radius can't be 0."
+    wall = set(faces)
+    own = {v for f in faces for v in f.verts}
+    err = _smaller_inside({f for v in own for f in v.link_faces if f not in wall}, own, frame, width)[1]
+    if err:
+        return err
     new, err = _wall_targets(faces, frame, width)
     if err == _HELD and recut:
         snap = bm.copy()
@@ -391,7 +424,7 @@ def wall_radius(bm, faces, frame, width, recut=True):
                 bad = mid
         side = "smallest" if width < 1.0 else "largest"
         good = math.ceil(good * 100 - 1e-6) / 100 if width < 1.0 else math.floor(good * 100 + 1e-6) / 100
-        return "The faces around this wall hold its border: %s width %.2f here." % (side, good)
+        return "The faces around this wall hold its border. The %s width here is %.2f." % (side, good)
     if err:
         return err
     for v, p in new.items():
@@ -563,12 +596,64 @@ def recut_ok(faces, frame):
     return cut[0]
 
 
+def cut_sides(faces, frame):
+    """recut_ok, except on a wall that is a plain part of a circle: it is changed as an arc, and its
+    count is the arc's own, not the one of the full circle."""
+    sides = recut_ok(faces, frame)
+    if sides is None:
+        return None
+    g, err = extract_grid(list(faces))
+    return sides if err or any(g.cyclic) else None
+
+
+def _edges_away(bm, axis, c, reach, lo, hi):
+    """The edges away from a hole (further than `reach` from its axis, or past its two ends), as
+    pairs of places, and how many times each is there."""
+    at = {}
+    for v in bm.verts:
+        d = v.co - c
+        h = d.dot(axis)
+        at[v] = d - axis * h, -1 if h < lo else 1 if h > hi else 0
+    out = Counter()
+    for e in bm.edges:
+        (p, hp), (q, hq) = (at[v] for v in e.verts)
+        if not (hp and hp == hq):
+            d = q - p
+            t = max(0.0, min(1.0, -p.dot(d) / d.length_squared)) if d.length_squared > 0.0 else 0.0
+            if (p + d * t).length <= reach:
+                continue        # over the hole: cut with it
+        out[frozenset(tuple(v.co) for v in e.verts)] += 1
+    return out
+
+
+def flat_rims(faces):
+    """True if each border of the wall is cut in one flat face or several in the same plane."""
+    fset = set(faces)
+    loops = selection_boundary(faces)
+    if not loops or len(loops) != 2:
+        return False
+    for loop in loops:
+        n = None
+        for a, b in zip(loop, loop[1:] + loop[:1]):
+            for f in edge_between(a, b).link_faces:
+                if f in fset:
+                    continue
+                n = n or f.normal
+                if n.dot(f.normal) < 0.99999:
+                    return False
+    return True
+
+
 def wall_recut(bm, faces, frame, width, sides=None):
     """The wall cut again at `width` times its radius, with `sides` sides (its own count if
     None): None, or an error (the mesh is then left changed: restore it)."""
+    axis, c = frame[:2]
+    if sum((f.calc_center_median() - c).dot(f.normal) * f.calc_area() for f in faces) > 0:
+        # the outside of a part: nothing to cut there (a tube's outer wall would go through its bore)
+        return "This wall isn't a hole's. It can't be cut again."
     cut = _cutter_sides(faces, frame)
     if cut is None:
-        return "This hole wasn't cut by a regular prism: it can't be cut again."
+        return "This hole can't be cut again. It wasn't cut by a regular prism."
     own, phase = cut
     sides = sides or own
     a0 = phase + math.pi / sides        # one facet keeps the direction of an old one
@@ -579,8 +664,15 @@ def wall_recut(bm, faces, frame, width, sides=None):
     if err:
         return err
     R = r * width
+    past = r * (0.25 + 2 * abs(width - 1.0))
+    away = (axis, c, 1.01 * max(r, R), min(hs) - past, max(hs) + past)
+    before = _edges_away(bm, *away)
     me_a = bpy.data.meshes.new("_facetor_a")
     me_b = bpy.data.meshes.new("_facetor_b")
+    # the boolean gives every face the first material when the mesh has no slots of its own: kept in a layer
+    mats = bm.faces.layers.int.new("_facetor_mat")
+    for f in bm.faces:
+        f[mats] = f.material_index
     bm.to_mesh(me_a)
     cb = bmesh.new()
     ring = []
@@ -611,12 +703,21 @@ def wall_recut(bm, faces, frame, width, sides=None):
         bm.clear()
         bm.from_mesh(result)
         bm.select_mode = mode       # from_mesh clears it (the header's mode then shows nothing)
+        mats = bm.faces.layers.int.get("_facetor_mat")
+        if mats:
+            for f in bm.faces:
+                f.material_index = f[mats]
+            bm.faces.layers.int.remove(mats)
     finally:
         bpy.data.objects.remove(oa)
         bpy.data.objects.remove(ob)
         for m in (me_a, me_b, result):
             if m is not None:
                 bpy.data.meshes.remove(m)
+    if _edges_away(bm, *away) != before:
+        # an exact boolean solves the whole mesh: faces that cross or an open edge elsewhere
+        # (engraved letters) were redone too
+        return "This hole can't be cut again. The rest of the mesh would change."
     # the new wall selected
     # (on a cutter's facet: its plane at the apothem, its vertices inside the circle)
     tol = 0.01 * R

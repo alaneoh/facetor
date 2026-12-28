@@ -1,4 +1,4 @@
-# Facetor – User guide (version 1.1.1)
+# Facetor – User guide (version 1.2.0)
 
 Blender add-on that changes the number of segments of a round shape while
 keeping its silhouette: sides of a cylinder or a hole, segments of a bevel
@@ -12,7 +12,7 @@ Edit > Preferences > Get Extensions, search for **Facetor**, click Install.
 
 **From a file:**
 1. Edit > Preferences > Get Extensions > arrow at the top right > Install from Disk.
-2. Pick `facetor-1.1.1.zip`. You can also drag the .zip into Blender.
+2. Pick `facetor-1.2.0.zip`. You can also drag the .zip into Blender.
 
 If an older version is installed, remove it and restart Blender first,
 otherwise both fight over Alt+B.
@@ -21,11 +21,11 @@ otherwise both fight over Alt+B.
 
 1. In Edit Mode, select the faces of the shape.
    - **Hole:** select only the hole's edge loop (edge mode + Alt+click).
-   - **Tube:** you can also Alt+click one ring of it (edge mode): its sides
-     change, S gives its rings.
-   - **Fillet:** you can also select only the edges of one curve (an open
-     chain). Facetor takes the strips of faces running along it, up to the
-     large flat faces.
+   - **One edge loop:** Alt+click a loop of a fillet, a tube or any curved
+     surface (edge mode). Only this loop changes: the faces that touch it
+     become n-gons, the next loops stay as they are. Several loops at once is
+     fine. S sets the number of columns between its two neighbour loops, 1
+     removes the loop. To change the whole surface, select its faces.
    - **Rounded corner on a flat face** (e.g. a plane bevelled with Blender's
      Bevel in vertex mode): select the vertices or edges of the rounded
      corner. Several corners at once is fine.
@@ -34,7 +34,7 @@ otherwise both fight over Alt+B.
 
 | Input | Action |
 |---|---|
-| Mouse wheel | +1 / -1 segment |
+| Mouse wheel | +1 / -1 segment. On a heavy part the change is made when the wheel stops |
 | Ctrl + wheel | next / previous multiple of 4 |
 | 0-9, . | Type a value (top row or numpad, Backspace to correct), applied as you type; Enter or click confirms. It sets the segments, or the width after W, or the shape after P |
 | S | Switch direction (see below) |
@@ -75,7 +75,8 @@ count before the change, profile type, width, shape).
 (count, profile type, width, shape): come back to it with S and you find its
 values again. The result is always the original part changed in the order you
 set the directions, the same as the redo panel gives. A direction set back to
-its own count is left as it was. Triangulate (T) applies to the whole result.
+its own count is left as it was, unless some of the selected surfaces have
+another count: the number asked for is given to all of them. Triangulate (T) applies to the whole result.
 
 4. After confirming, the Adjust Last Operation panel (bottom left) still lets
    you tweak the values.
@@ -85,8 +86,9 @@ its own count is left as it was. Triangulate (T) applies to the whole result.
 - Cylinders, tubes, bent pipes (select the ring or the whole object).
 - Bevels and fillets (select the bevel faces).
 - Round parts with a slot or a recess, flat or domed, like a screw head
-  (select the whole part): every ring gets the same number of sides and the
-  recess stays in place. Cross recesses work too.
+  (select the whole part): every ring gets the same number of sides, and the
+  recess follows them. It keeps its width, its direction and its depth. Cross
+  recesses work too.
 - CAD strips with n-gons (if it is a straight extrusion). Width scales each
   end around its corner when the strip is a fillet between two faces.
 - Parts of revolution: width scales each rounded part of the profile around
@@ -126,10 +128,9 @@ its own count is left as it was. Triangulate (T) applies to the whole result.
 - Domes cut by geometry you don't select (a dish crossed by a raised bar,
   a dish whose rim is cut by a step): select the dome's faces (a bar
   standing on the dish may be selected with it: it is kept as it is). They
-  change together as one dome (S: rings of the profile); the cut edge stays
-  exactly where it is and the faces next to it become n-gons where needed.
-  Under 8 sides the two halves share the count (an odd count gives one more
-  segment to one half).
+  change together as one dome (S: rings of the profile), with a regular outline
+  at every count. The other geometry stays in place, and the faces along the
+  cut become n-gons where needed.
 - A box bevelled on all its edges (corners where three fillets meet, made by
   Blender's Bevel): select every fillet, or the whole box (its flat faces are
   left as they are). They all change, and each corner is rebuilt the same way
@@ -143,23 +144,29 @@ its own count is left as it was. Triangulate (T) applies to the whole result.
   as one bevel, the chamfers and their corners round like Bevel.
 - Two fillets meeting at a mitre (an L, a frame corner): Alt+B changes the
   fillets' segments; S goes along them.
-- A whole torus, both directions (also from an edge loop around it).
-- Fillets around a rounded box (a button): one edge chain across a straight
-  side, the whole fillet, or one corner (S: the fillet segments). A last
+- A whole torus, both directions.
+- Fillets around a rounded box (a button): the whole fillet, or one corner (S: the fillet segments). A last
   fillet segment notched by cut-outs, selected with it, is kept as it is.
-  On an edge chain between n-gons, S sets the number of columns of the
-  straight side between the two lines next to the chain.
 - Parts of revolution split into pieces with different side counts (e.g. a
   51-sided tip and a 52-sided rod): select everything to get the same count
   everywhere, or select only the piece to fix and give it the other piece's
   count.
+- Pockets and other groups of fillets exported by CAD software as separate
+  patches: select them all, they change together with their corners.
+- Threads, on a screw, a rod or in a nut: select the whole thread, or the
+  whole part. The number is the sides of one turn, and every surface of the
+  thread gets the same lines.
+- Outlines made of arcs and flats, like a shaft with a flat, a slot or a
+  rounded box: only the arcs change, the flats and the sharp corners stay.
 
 ## Tips
 
 - Same number of segments on several parts: select them all, click the
-  reference part last, then Alt+B.
-- UVs, seams, sharp edges, bevel weights, creases, vertex groups, color
-  attributes and other attributes are carried over to the new geometry
+  reference part last, press Alt+B and type the number shown, or any other.
+  Every surface gets it. If one can't, nothing changes and the message says
+  which one.
+- UVs, custom normals, seams, sharp edges, bevel weights, creases, vertex
+  groups, color attributes and other attributes are carried over to the new geometry
   (edges that were already there keep their own marks). The UVs of new faces
   are interpolated from the old ones: a
   quick check (and a re-unwrap if needed) is still a good idea on parts that
@@ -181,8 +188,9 @@ its own count is left as it was. Triangulate (T) applies to the whole result.
   edge of the selection is held by other faces in too many places to go lower.
 - **A hole of 5 or 6 sides among 4 faces** leaves one concave quad (the
   sides can't share the 4 faces evenly); press T to triangulate it.
-- **Not handled yet:** threads; corners from CAD exports (made of triangles)
-  are kept as they are.
+- **Kept as they are:** corners from CAD exports made of triangles.
+- **"Select the whole thread ...":** one surface of a thread is held on both
+  sides by the next ones. Select the crest, the root and the flanks together.
 - **"The width can't change on ...":** that mode keeps its shape (recesses,
   domes cut by a bar, round parts with details...): set Width back to 1.
 

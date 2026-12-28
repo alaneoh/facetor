@@ -1,5 +1,80 @@
 # Changelog
 
+## 1.2.0 – 2026-12-28
+
+### New
+- Threads: select the whole thread, or the whole screw, rod or nut. The number
+  is the sides of one turn, and all the surfaces of the thread share the same
+  lines.
+- Pockets and other groups of fillets exported by CAD software as separate
+  patches change together, with their corners.
+- A round part cut by other geometry is changed as a whole, wherever the cut
+  is: slanted across several rows, at both ends or up to the first row. The cut
+  stays exactly where it was.
+- Round surfaces no other method can read are changed from their own shape.
+- An edge loop selected on a curved surface changes alone, open or going all
+  around: the faces that touch it become n-gons and the loops beside it stay.
+  It used to change the whole surface, which you get by selecting its faces.
+  S sets how many columns there are between its two neighbours.
+
+### Fixed and improved
+- Shading is kept: the custom normals of the CAD export follow the change, so
+  large flat faces beside a fillet no longer show reflections.
+- A whole part selected at once opens several times faster.
+- On a heavy part, several notches of the mouse wheel in a row are done at once
+  when the wheel stops. The number follows in the header meanwhile.
+- Nothing changes when you confirm at the part's own count.
+- A part whose own count can't be built again opens without an error. Scroll or
+  type to reach a count that works.
+- A typed count confirmed after a width or a shape that failed gives the same
+  mesh as the redo panel.
+- Several surfaces selected together all get the number asked for, also when it
+  is the number already shown. When one of them can't have it, nothing changes
+  and the message says which one.
+- A part you changed opens again on the number you gave it, in the same
+  direction. A fillet made very fine used to open on the wrong direction.
+  Typing the same number again changes nothing.
+- Sharp corners and flat sides stay: the bevel around a box, a shaft with a
+  flat, a slot or a rounded box used to be spread like a circle.
+- Everything selected at once: the flat faces are kept, only the round parts
+  change.
+- Each new face keeps the material of the face it replaces and gets its own
+  UVs. Vertex groups and other attributes are read at the right place.
+- UVs stay on the surface they come from. A new face across a UV seam could go
+  past the edge of its island, sometimes very far from it.
+- The count shown on a part of a circle is its own, not the one of a full
+  circle.
+- A cylinder selected with its fillet starts with its sides. S goes to the
+  fillet, and pressing S again always comes back to the first direction.
+- Several holes that cross can be changed together when each can be read on its
+  own. A hole's rim can be changed again after a first change.
+- Screws with a slot or a recess work at lower counts and at more of them.
+- A slot, a recess or a cut follows the sides of its round part: 6 sides make a
+  true hexagon at every height, and the old points along the edges of the
+  detail are gone. The detail keeps its width, its direction and its depth.
+- Fillets of uneven width, which follow neither an axis nor a straight line,
+  can be changed one at a time when they keep the UVs of the CAD export.
+- Width works on more kinds of round parts, and its refusals say why.
+- Fillets made of CAD patches keep their lines across. The face count follows the
+  number of segments, down as well as up.
+- A round part whose wall ends on a flat plate changes with it: the flat faces of
+  the plate follow the new outline instead of ending in long thin triangles.
+- Fewer thin triangles beside a border that has to stay.
+- A fillet of two segments is counted across, not along.
+- S on a part with a single direction says so instead of giving the sides again.
+- Groups of surfaces that no single method can change are done one surface after
+  the other, from 3 segments up. All of them get the number or nothing changes.
+- A surface held on every side by the faces around it takes many more numbers.
+  Its new lines can end anywhere on its edge, and nothing around it moves.
+- Every change is checked before it is kept. One that would cross or fold faces,
+  turn them over, pull a flat face out of shape or lose a part of the surface is
+  refused and the mesh stays as it was.
+- Faces that touch without being joined are refused at once: use Merge by
+  Distance first.
+- Objects with shape keys are refused, a change would lose the keys.
+- A count that would make more than 30000 faces is refused before anything is
+  done.
+
 ## 1.1.1 – 2026-12-19
 
 ### New

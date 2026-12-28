@@ -270,7 +270,7 @@ def extract_grid(comp, active=None):
                     pi = npi
     for di, dj in diffs:
         if (di and not (pi and di % pi == 0)) or (dj and not (pj and dj % pj == 0)):
-            return None, "The quad patch is twisted (not a clean grid)."
+            return None, "The quad patch is twisted. It is not a clean grid."
 
     all_c = [c for cs in vcoords.values() for c in cs]
     imin = min(c[0] for c in all_c)
@@ -288,12 +288,12 @@ def extract_grid(comp, active=None):
             return None, "The quad patch overlaps itself."
         key = cc.pop()
         if key in V and V[key] is not v:
-            return None, "The quad patch is not a clean grid (poles or merged vertices)."
+            return None, "The quad patch is not a clean grid. It has poles or merged vertices."
         V[key] = v
     ni = pi if pi else max(c[0] for c in all_c) - imin + 1
     nj = pj if pj else max(c[1] for c in all_c) - jmin + 1
     if len(V) != ni * nj:
-        return None, "The quad patch is not rectangular (holes, poles or uneven rows)."
+        return None, "The quad patch is not rectangular. It has holes, poles or uneven rows."
 
     faces = {}
     for f, cf in face_corners.items():
@@ -358,6 +358,55 @@ def side_tangency(g, d):
     return sum(angs) / len(angs) if angs else math.pi / 2
 
 
+def rolls_into_sides(g, d):
+    """True if the profiles of direction d are a round shape cut coarsely (a fillet of two
+    segments): on both sides the grid meets the faces around it at about half the angle it turns
+    by inside, as the chords of an arc tangent to them do. A wall and a chamfer don't."""
+    turn = direction_stats(g, d)[1]
+    if g.cyclic[d] or turn < math.radians(3):
+        return False
+    profs = grid_profiles(g, d)
+    for idx in (0, -1):
+        angs = []
+        for p, q in zip(profs, profs[1:]):
+            face = next((f for f in p[idx].link_faces if f in g.fset and f in q[idx].link_faces), None)
+            # the border between the two profiles, with the vertices of lines that end on it
+            run = [] if face is None else [
+                e.link_faces[0].normal.angle(e.link_faces[1].normal, math.pi / 2) for e in face.edges
+                if len(e.link_faces) == 2 and not all(f in g.fset for f in e.link_faces)
+                and not any(v in o and v is not o[idx] for v in e.verts for o in (p, q))]
+            if run:
+                angs.append(sum(run) / len(run))
+        if len(angs) * 2 < len(profs) - 1 or not 0.25 < sum(angs) / len(angs) / turn < 0.75:
+            return False
+    return True
+
+
+def between_curves(g, d):
+    """True for a flat strip that goes on, on both sides, into round surfaces (the straight fillet between
+    two round corners of a box): a straight part, not a chamfer between two faces."""
+    if g.cyclic[d] or g.n[d] != 2:
+        return False
+    profs = grid_profiles(g, d)
+    for idx in (0, -1):
+        found = curved = 0
+        for p, q in zip(profs, profs[1:]):
+            e = edge_between(p[idx], q[idx])
+            face = next((f for f in e.link_faces if f in g.fset), None) if e else None
+            out = next((f for f in e.link_faces if f not in g.fset), None) if e else None
+            if face is None or out is None:
+                continue
+            found += 1
+            if len(out.verts) > 4 or face.normal.angle(out.normal, math.pi) > math.radians(30):
+                continue
+            far = next(l for l in out.loops if l.edge is e).link_loop_next.link_loop_next.edge
+            nxt = next((f for f in far.link_faces if f is not out), None)
+            curved += nxt is not None and math.radians(1) < out.normal.angle(nxt.normal, 0.0) < math.radians(60)
+        if not found or 2 * curved < found:
+            return False
+    return True
+
+
 def _kinked(g, d):
     """True if the profiles of direction d turn sharply at one joint (> 60 degrees: the mitre
     where two fillets meet, not an arc, whose segments turn far less each)."""
@@ -389,6 +438,8 @@ def auto_direction(g):
         opn = 1 - cyc
         if S[opn] == 1 or T[opn] < small:
             return cyc
+        if S[opn] == 2 and not rolls_into_sides(g, opn):
+            return cyc      # a wall and its chamfer, nothing round across
         if Lg[opn] < 0.5 * Lg[cyc] and T[opn] > T[cyc]:
             return opn
         return cyc
@@ -411,7 +462,7 @@ def auto_direction(g):
 def fit_circle(pts):
     P = np.array([tuple(p) for p in pts], dtype=float)
     c = P.mean(axis=0)
-    U, S, Vt = np.linalg.svd(P - c)
+    U, S, Vt = np.linalg.svd(P - c, full_matrices=len(P) < 3)
     if S[0] < 1e-12 or S[1] < 1e-6 * S[0]:
         return None  # collinear
     ex, ey, ez = Vt[0], Vt[1], Vt[2]
@@ -855,7 +906,7 @@ def profile_reduce(bm, faces, n, prefer_axes):
 
     rim_cols = [ci for ci, comp in enumerate(columns) if any(v in ref_face.verts for v in comp)]
     if rim_cols and sum(1 for ci in rim_cols if len(columns[ci]) >= 2) < 0.5 * len(rim_cols):
-        return "This round part isn't a straight extrusion (domed or chamfered rim): it's left as it is.", None
+        return "This round part is left as it is. It isn't a straight extrusion, its rim is domed or chamfered.", None
 
     pinned, spokes = set(), set()
     for ci, comp in enumerate(columns):
@@ -873,7 +924,7 @@ def profile_reduce(bm, faces, n, prefer_axes):
                 break
 
     if len(pinned) > max(8, 0.25 * len(columns)):
-        return "Too many details around this round part: it's left as it is.", None
+        return "This round part is left as it is. Too many details surround it.", None
 
     # Target angles of the new regular polygon (same symmetry as the original)
     step_new = 2 * math.pi / n
@@ -1029,8 +1080,21 @@ def hole_axis(pts):
     return best, best_c
 
 
+def turning_points(pts):
+    """The outline without the points in the middle of its straight edges (where a line of the faces
+    around ends): they aren't on the circle, and would tilt it."""
+    n = len(pts)
+    out = []
+    for i, p in enumerate(pts):
+        a, b = p - pts[i - 1], pts[(i + 1) % n] - p
+        if a.length < 1e-12 or b.length < 1e-12 or a.angle(b) > 0.05 * TAU / n:
+            out.append(p)
+    return out if len(out) >= 3 else pts
+
+
 def hole_frame(pts):
     """Cylinder the outline lies on: (axis, centre, radius, u, w) or None."""
+    pts = turning_points(pts)
     axis, rel_err = hole_axis(pts)
     if rel_err > 0.01:
         return None
@@ -1123,6 +1187,10 @@ def _onward(v, nxt, inside):
         if k > 0.5 and (best is None or k > best[0]):
             best = (k, o)
     return best[1] if best else None
+
+
+NO_CORNER_ERR = ("The width can't change here. This surface isn't a fillet between two flat faces, "
+                 "they don't meet at a corner in front of it.")
 
 
 def chain_end_corner(chain, inside):

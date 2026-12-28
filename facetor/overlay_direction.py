@@ -31,8 +31,9 @@ import bmesh
 import bpy
 from mathutils import Vector
 
-from .core import hole_frame, ordered
-from .revolution import revolution_cut_rings, revolution_rings
+from .core import grid_profiles, hole_frame, ordered
+from .revolution import revolution_cut_rings, revolution_details, revolution_rings
+from .selection import analyse
 
 # chevrons kept per line at most (one per segment, every k-th beyond that); the draw callback
 # thins them out again by their spacing on screen
@@ -122,6 +123,7 @@ def _redraw():
 
 def clear(op):
     """Nothing to show (before a change, or after one that failed)."""
+    getattr(op, "_ways", {}).get(bool(op.swap), {}).clear()
     st = getattr(op, "_dir_overlay", None)
     if st is not None and st.lines:
         st.lines = []
@@ -131,19 +133,21 @@ def clear(op):
 
 def note(op, obj, kind, data=None):
     """Record the line of the active direction after a successful change of `obj` (None: the
-    object in edit mode). kind: "grid" (data = the plans), "revolution", "chain" (selected
+    object in edit mode). kind: "grid" (data = the plans), "revolution", "sides" (around it), "chain" (selected
     edges), "loop" (hole), "chains" (data = [(vertices, closed)] the mode built), "circle"
-    (data = profile_reduce's), "walk" (round part rebuilt around an axis, data = the count)."""
+    (data = profile_reduce's), "own" (the part as it is), "walk" (round part rebuilt around an axis, data = the count)."""
     st = getattr(op, "_dir_overlay", None)
-    if st is None:
-        return
     try:
         if obj is None:
             obj = bpy.context.edit_object
         bm = bmesh.from_edit_mesh(obj.data)
         lines = direction_lines(bm, kind, bool(op.swap), data, obj.matrix_world)
+        # kept with the result (made.note), also when nothing is drawn
+        op._ways[bool(op.swap)].setdefault(obj.name, []).extend(lines)
     except Exception:
         lines = []          # drawing nothing rather than something wrong
+    if st is None:
+        return
     st.lines = (st.lines + lines)[:MAX_LINES]
     st.swap = bool(op.swap)
     st.segs = build_segments(st.lines)
@@ -218,8 +222,8 @@ def _rings_on_axis(verts, a, c):
     return rings
 
 
-def _revolution_chains(bm, swap, axis=None):
-    sel = [f for f in bm.faces if f.select]
+def _revolution_chains(bm, swap, axis=None, faces=None):
+    sel = faces or [f for f in bm.faces if f.select]
     if not sel:
         return []
     res, err = revolution_rings(bm, sel)
@@ -350,6 +354,10 @@ def direction_lines(bm, kind, swap, data=None, matrix=None):
         chains = _grid_chains(data)
     elif kind == "revolution":
         chains = _revolution_chains(bm, swap, data)
+    elif kind == "sides":
+        chains = _revolution_chains(bm, False, data)     # around, whichever direction S is on
+    elif kind == "own":
+        chains = _own_chains(bm, swap)
     elif kind == "chain":
         chains = _chain_chains(bm)
     elif kind == "loop":
@@ -372,6 +380,22 @@ def direction_lines(bm, kind, swap, data=None, matrix=None):
             pts = [matrix @ p for p in pts]
             nrm = [(nm @ n).normalized() if n is not None else None for n in nrm]
         out.append((pts, nrm, closed and len(pts) > 2))
+    return out
+
+
+def _own_chains(bm, swap):
+    """A part left as it is (its own count can't be rebuilt): the direction read on it."""
+    sel = [f for f in bm.faces if f.select]
+    if not sel:
+        return []
+    details = revolution_details(bm, sel) if revolution_rings(bm, sel)[1] is not None else None
+    chains = _revolution_chains(bm, swap, faces=details[0] if details else None)
+    if chains:
+        return chains
+    out = []
+    for g, d in analyse(bm, swap, record=False)[0]:
+        profs = grid_profiles(g, d)
+        out.append((list(profs[len(profs) // 2]), bool(g.cyclic[d])))
     return out
 
 

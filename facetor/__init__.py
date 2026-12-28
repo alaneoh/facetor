@@ -21,7 +21,7 @@
 bl_info = {
     "name": "Facetor",
     "author": "Alanéo Houssart",
-    "version": (1, 1, 1),
+    "version": (1, 2, 0),
     "blender": (4, 2, 0),
     "location": "Edit Mode > Face menu (Ctrl+F) / Edge menu (Ctrl+E) > Facetor, or Alt+B",
     "description": "Change the number of segments of cylinders, holes, bevels, fillets and other round shapes while keeping their silhouette",
@@ -38,9 +38,12 @@ Modules:
     outline     rounded corners on the outline of a flat n-gon
     holes       holes in flat or curved areas
     revolution  parts of revolution in several pieces or cut by a detail
+    ragged      ragged open end of a part of revolution: its loop, gaps and fans rebuilt
     recess      parts of revolution with a convex recess
     attributes  UVs, seams, sharp edges carried over; optional triangulation
     selection   which faces to process and how
+    process     the change: the modes tried in order on the selection, round wall width
+    made        what was made, kept on the mesh: count and direction known when it is opened again
     modal       the interactive operator (Alt+B), status bar, menu entry
     (here)      registration and the add-on preferences (Direction Line Size)
     overlay_direction  the active direction drawn in the viewport during the modal

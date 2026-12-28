@@ -26,6 +26,7 @@ import bmesh
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from .memo import cached
 from .core import TAU, _face_components, ordered
 from .grid import _resize_chain
 from .recess import _circle2d, _Curve
@@ -119,6 +120,7 @@ def _rows_by_faces(faces, ring_of, row_ids, border):
     return order, None
 
 
+@cached
 def dome_cut_setup(bm, faces):
     """Analysis of a dome cut by unselected geometry. Returns (data, None) or (None, error)."""
     if len(faces) < 4:
@@ -157,8 +159,10 @@ def dome_cut_setup(bm, faces):
                     return k
                 runs = sorted(changes, key=lambda i: (run_len(i), rings[ring_of[loop[i]]]["r"]), reverse=True)
                 best = runs[0]
-                if (run_len(runs[1]), rings[ring_of[loop[runs[1]]]]["r"]) != \
-                        (run_len(best), rings[ring_of[loop[best]]]["r"]):
+                (n0, r0), (n1, r1) = ((run_len(i), rings[ring_of[loop[i]]]["r"]) for i in runs[:2])
+                # two borders alike are the ends of a round edge, no dome. As wide within the rings' own
+                # tolerance: compared to the last digit, the answer changed from one reading to the next
+                if n0 != n1 or r0 - r1 > 0.005 * r0:
                     keep = {(best + k) % n for k in range(run_len(best))}
                     ring_edge = [ring_edge[i] and i in keep for i in range(n)]
                     changes = [best]
@@ -275,6 +279,12 @@ def dome_cut_setup(bm, faces):
         rim = sum(len(p["B"]) - 1 for p in pieces)
         if rim < LOW_SIDES:
             sides = rim
+    # a part of a turn, cut along the axis on both sides: its own columns, not those of a full turn
+    sector = len(pieces) == 1 and not pieces[0]["around"] and all(
+        min(abs((ang(v) - t + math.pi) % TAU - math.pi) for t in (pieces[0]["thB"][0], pieces[0]["thB"][-1])) < 1e-3
+        for v in cut if rh(v).x > 1e-3 * prof[0].x)
+    if sector:
+        sides = len(pieces[0]["B"]) - 1
     # phase of each piece: its middle (its axis of symmetry), and the column now nearest to it
     # (each piece may have its own: two halves of an odd number of sides)
     for p in pieces:
@@ -295,7 +305,7 @@ def dome_cut_setup(bm, faces):
     return dict(c=c, a=a, u=u, w=w, ang=ang, rh=rh, pieces=pieces, cut=cut, order=order,
                 rings=rings, prof=prof, row_s=row_s, curve=curve, start=start, arc=arc, pole=pole,
                 sides=sides, profile_count=profile_count,
-                border=border, fset=fset, has_pole=has_pole), None
+                border=border, fset=fset, has_pole=has_pole, sector=sector), None
 
 
 LOW_SIDES = 8

@@ -34,10 +34,12 @@ from .core import (
     custom_profile,
     edge_between,
     extract_grid,
+    fit_circle,
     grid_profiles,
     keep_closed,
     keep_open,
     polyline_param,
+    rolls_into_sides,
     round_profile,
     with_extras,
     STRAIGHT,
@@ -113,12 +115,12 @@ def collapse_to_corners(bm, g, d):
         return "Couldn't find the corner of this bevel from the faces next to it: it can't be merged.", None
     size = max(max((p[0].co - p[-1].co).length for p in profs),
                max((c - corners[0]).length for c in corners)) or 1.0
-    verts = set()
+    verts = {}      # (in the profiles' order: once moved, nothing tells them apart)
     for p, c in zip(profs, corners):
         for v in p:
             v.co = c
-            verts.add(v)
-    bmesh.ops.remove_doubles(bm, verts=ordered(verts), dist=1e-6 * size)
+            verts[v] = None
+    bmesh.ops.remove_doubles(bm, verts=list(verts), dist=1e-6 * size)
     return None, corners
 
 
@@ -557,7 +559,120 @@ def _band_fill(bm, chain, ring, old):
     return made
 
 
+class Pinned:
+    """How `_resize_chain` treats the vertices outside lines end on, for the change under way (set
+    by process.process): kept near their place, or spread evenly; used: it made a difference."""
+    on, used = True, False
+
+
+PINNED = Pinned()
+
+
+def _slots(chain, pinned, targets, closed):
+    """The new point each pinned vertex goes to: the nearest ones, in the same order (least total
+    distance). None if there are more pinned vertices than points."""
+    n, m = len(targets), len(pinned)
+    if m > n:
+        return None
+    inf = float("inf")
+    cost = [[(chain[i].co - t).length_squared for t in targets] for i in pinned]
+    best = None
+    # closed: the first pinned vertex takes a point near it, the others follow round the ring
+    firsts = sorted(range(n), key=lambda j: cost[0][j])[:3] if closed else [0]
+    for f in firsts:
+        order = [(f + j) % n for j in range(n)]
+        prev = [cost[0][order[0]]] + [inf] * (n - 1)
+        back = []
+        for k in range(1, m):
+            cur, bk, lo, at = [inf] * n, [0] * n, inf, -1
+            for j in range(1, n):
+                if prev[j - 1] < lo:
+                    lo, at = prev[j - 1], j - 1
+                if lo < inf:
+                    cur[j], bk[j] = lo + cost[k][order[j]], at
+            back.append(bk)
+            prev = cur
+        j = min(range(n), key=lambda q: prev[q]) if closed else n - 1
+        if prev[j] == inf or (best and prev[j] >= best[0]):
+            continue
+        total, path = prev[j], [j]
+        for bk in reversed(back):
+            path.append(bk[path[-1]])
+        best = (total, [order[q] for q in reversed(path)])
+    return best[1] if best else None
+
+
+def _resize_pinned(bm, chain, closed, targets, pinned, slots):
+    """The chain with one vertex per target: the pinned ones at their own slots, between them the
+    vertices kept evenly, or edges split when there aren't enough."""
+    n = len(targets)
+    out = [None] * n
+    pairs = list(zip(range(len(pinned)), range(1, len(pinned)))) + ([(len(pinned) - 1, 0)] if closed else [])
+    gone = []
+    todo = []
+    for a, b in pairs:
+        ia, ib = pinned[a], pinned[b]
+        span = (ib - ia) % len(chain) or len(chain)
+        need = (slots[b] - slots[a]) % n or n
+        between = [chain[(ia + q) % len(chain)] for q in range(1, span)]
+        out[slots[a]] = chain[ia]
+        want = need - 1
+        if len(between) >= want:
+            keep = {int((q + 1) * span / need + 0.5) - 1 for q in range(want)}
+            kept = [v for q, v in enumerate(between) if q in keep]
+            if len(kept) != want:
+                kept = between[:want]
+            ks = set(kept)
+            gone += [v for v in between if v not in ks]
+            for q, v in enumerate(kept):
+                out[(slots[a] + 1 + q) % n] = v
+        else:
+            todo.append((slots[a], [chain[ia]] + between + [chain[ib]], need))
+    if not closed:
+        out[slots[-1]] = chain[pinned[-1]]
+    if gone:
+        bmesh.ops.dissolve_verts(bm, verts=gone, use_face_split=False, use_boundary_tear=False)
+    for s0, line, need in todo:
+        segs = len(line) - 1
+        extra = need - segs
+        k = 1
+        for e_i in range(segs):
+            a, b = line[e_i], line[e_i + 1]
+            c = (e_i + 1) * extra // segs - e_i * extra // segs
+            edge, cur = edge_between(a, b), a
+            for q in range(c):
+                ne, nv = bmesh.utils.edge_split(edge, cur, 1.0 / (c + 1 - q))
+                if b not in edge.verts:
+                    edge = ne
+                out[(s0 + k) % n] = nv
+                k += 1
+                cur = nv
+            if e_i < segs - 1:
+                out[(s0 + k) % n] = b
+                k += 1
+    return out
+
+
 def _resize_chain(bm, chain, closed, count, new_pts, weld=False):
+    """Change the vertex count of a boundary chain still attached to outside faces. A vertex where
+    an outside line ends goes to the new point nearest to it, in order around the chain: the line
+    must not end on a point further along. More of them than points, or `weld`: `_resize_even`."""
+    M = len(chain) if closed else len(chain) - 1
+    if PINNED.on and new_pts is not None and not weld and count != M and len(new_pts) == (count if closed else count + 1):
+        cset = set(chain)
+        pinned = [i for i, v in enumerate(chain) if (not closed and i in (0, M)) or
+                  any(e.other_vert(v) not in cset for e in v.link_edges)]
+        if pinned:
+            slots = _slots(chain, pinned, new_pts, closed)
+            if slots is not None:
+                PINNED.used = True
+                out = _resize_pinned(bm, chain, closed, new_pts, pinned, slots)
+                if None not in out:
+                    return out
+    return _resize_even(bm, chain, closed, count, new_pts, weld)
+
+
+def _resize_even(bm, chain, closed, count, new_pts, weld=False):
     """Change the vertex count of a boundary chain still attached to outside faces.
     weld: (closed chain with more vertices joined to outside geometry than the new count) the
     vertices left out are welded into the nearest kept one, so the outside faces follow."""
@@ -963,6 +1078,19 @@ def _free_flat_side(bm, chain, closed, fans_only=False):
         bmesh.ops.dissolve_edges(bm, edges=ordered(edges), use_verts=False, use_face_split=False)
 
 
+def _along(corners, chain):
+    """Where each vertex of `chain` is along `corners`, in segments: 1.5 is halfway from the second to the third."""
+    out, j = [], 0
+    for v in chain:
+        if j < len(corners) and v is corners[j]:
+            j += 1
+            out.append(float(j - 1))
+        else:
+            a, b = corners[j - 1].co, corners[j].co
+            out.append(j - 1 + min(1.0, max(0.0, (v.co - a).dot(b - a) / max((b - a).length_squared, 1e-20))))
+    return out
+
+
 def _join_frozen(bm, plan, k, A, B, a_frozen):
     """Faces between a profile kept as it is (old vertices) and a new one: each new segment
     takes the old vertices that fall in it, so the faces are small n-gons (or triangles)."""
@@ -970,7 +1098,20 @@ def _join_frozen(bm, plan, k, A, B, a_frozen):
     F, N = (A, B) if a_frozen else (B, A)
     pn = plan["params"][(k + 1) if a_frozen else k]
     groups = []      # (old j0..j1, new i0..i1) facing each other
-    if seg <= M:
+    at = list(range(M + 1))
+    whole = _chain_with_extras(F, False, plan.get("extras")) if seg > M else F
+    if len(whole) > seg:
+        # held by the vertices of T-junctions between its own: as many faces as new segments
+        F, at = whole, _along(F, whole)
+        cuts = [0]
+        for i in range(1, seg):
+            lo = cuts[-1]
+            j = max(lo, min(range(len(F)), key=lambda x: abs(at[x] - pn[i])))
+            if j == lo and j + 1 < len(F) and at[j + 1] - pn[i] < pn[i + 1] - pn[i]:
+                j += 1
+            cuts.append(j)
+        groups = [(j0, j1, i, i + 1) for i, (j0, j1) in enumerate(zip(cuts, cuts[1:] + [len(F) - 1]))]
+    elif seg <= M:
         for i in range(seg):
             j0 = max(0, min(M, int(round(pn[i]))))
             j1 = max(j0, min(M, int(round(pn[i + 1]))))
@@ -1005,7 +1146,7 @@ def _join_frozen(bm, plan, k, A, B, a_frozen):
             f = bm.faces.get(vs)
             if f is None:
                 continue
-        old = plan["old_faces"].get((max(0, min(M - 1, j0)), k))
+        old = plan["old_faces"].get((max(0, min(M - 1, int(at[j0]))), k))
         if old:
             f.material_index, f.smooth = old[0], old[1]
         out.append(f)
@@ -1143,7 +1284,7 @@ def extend_t_columns(bm, faces, max_iter=None):
     ring = loops >= 2
 
     queue = ordered(f for f in fset if len(f.verts) > 4)
-    it = 0
+    it = rows = 0
     while queue:
         f = queue.pop()
         tg = find_target(f)
@@ -1164,12 +1305,16 @@ def extend_t_columns(bm, faces, max_iter=None):
             # of a fillet): taken out, its faces are joined two by two
             line = line_from(t, stems[0])
             sel_verts = {v for g in fset for v in g.verts}
-            before = set(bm.faces)
+            rows += 1
+            if rows > 150:
+                return None     # no band with a few rows too many: lines all over, and slow
+            before = {g for v in sel_verts for g in v.link_faces}
             bmesh.ops.dissolve_edges(bm, edges=line, use_verts=True, use_face_split=False)
             # the faces kept, and the ones made by the dissolve inside the selection (it remakes
             # the faces beside the line too: a cylinder with a row on one half only lost 10)
-            fset = {g for g in bm.faces if g in fset or
-                    (g not in before and all(v in sel_verts for v in g.verts))}
+            fset = {g for g in fset if g.is_valid} | {
+                g for v in sel_verts if v.is_valid for g in v.link_faces
+                if g not in before and all(v in sel_verts for v in g.verts)}
             for g in fset:
                 g.select = True
             queue = ordered(g for g in fset if len(g.verts) > 4)
@@ -1280,21 +1425,35 @@ def _subgrid(g, d, lo, hi):
 
 def curved_runs(g, d, min_turn=math.radians(0.5), max_turn=math.radians(60)):
     """Vertex index ranges (lo, hi) along open dimension d that are smooth curves (fillets)."""
+    turn, ratio, seg = _line(g, d)
+    turn[0] = turn[-1] = 0.0
+    ratio[0] = ratio[-1] = 99.0
+    return _curved(turn, ratio, seg, min_turn, max_turn)
+
+
+def _line(g, d):
+    """How the profiles of direction d go, on average: (turn, length ratio of the two segments) at
+    each vertex, and the length of each segment a..a+1."""
     profs = grid_profiles(g, d)
-    n = len(profs[0])
-    turn = [0.0] * n
-    ratio = [99.0] * n
-    # mean length of each segment a..a+1 over the profiles
-    seg = [sum((p[a + 1].co - p[a].co).length for p in profs) / len(profs) for a in range(n - 1)]
-    for a in range(1, n - 1):
+    n, closed = len(profs[0]), g.cyclic[d]
+    seg = [sum((p[(a + 1) % n].co - p[a].co).length for p in profs) / len(profs)
+           for a in range(n if closed else n - 1)]
+    turn, ratio = [0.0] * n, [99.0] * n
+    for a in range(n) if closed else range(1, n - 1):
         vals, rats = [], []
         for p in profs:
-            v1, v2 = p[a].co - p[a - 1].co, p[a + 1].co - p[a].co
+            v1, v2 = p[a].co - p[a - 1].co, p[(a + 1) % n].co - p[a].co
             if v1.length > 1e-12 and v2.length > 1e-12:
                 vals.append(v1.angle(v2))
                 rats.append(max(v1.length, v2.length) / min(v1.length, v2.length))
         turn[a] = sum(vals) / len(vals) if vals else 0.0
         ratio[a] = sum(rats) / len(rats) if rats else 99.0
+    return turn, ratio, seg
+
+
+def _curved(turn, ratio, seg, min_turn, max_turn):
+    """curved_runs on an open line given by its turns, ratios and segments."""
+    n = len(turn)
 
     def inside(a):
         return min_turn < turn[a] < max_turn and ratio[a] < 2.5
@@ -1397,13 +1556,113 @@ def cyclic_curved_runs(g, d, min_turn=math.radians(0.5), max_turn=math.radians(6
     return runs
 
 
-def resample_bands(g, d):
-    """The bands to resample along open dimension d: only the fillets when the profile also has
-    straight parts, else the whole profile."""
-    if g.cyclic[d]:
+SHARP = math.radians(59)        # a joint of a line that turns by this much is a corner (a hexagon's too)
+STRAIGHT_TURN = math.radians(0.5)
+EVEN = 1.35                     # segments this alike: a round line cut coarsely, whatever it turns by
+
+
+def sharp_line(g, d):
+    """True if every joint of the profiles of direction d is a sharp corner, or straight: the sides of a
+    box or of a hexagon, or of a cylinder cut in so few sides that nothing tells them apart."""
+    turn, _, seg = _line(g, d)
+    if g.cyclic[d] and max(seg) < EVEN * min(seg) and _marks(g, d, turn) is False:
+        return False
+    joints = turn if g.cyclic[d] else turn[1:-1]
+    return any(t >= SHARP for t in joints) and all(t >= SHARP or t < STRAIGHT_TURN for t in joints)
+
+
+def _marks(g, d, turn):
+    """What the edges along the sharp joints of a line say of them: True for corners (most marked sharp),
+    False for a round surface cut in few sides (all smooth, between smooth faces), else None."""
+    profs = grid_profiles(g, d)
+    rails = [(p[a], q[a]) for a, t in enumerate(turn) if t >= SHARP for p, q in zip(profs, profs[1:])]
+    # (the mitre of two fillets starts flat: only where the faces really meet at an angle)
+    edges = [e for e in (edge_between(v, w) for v, w in rails)
+             if e and len(e.link_faces) == 2 and e.calc_face_angle(0.0) > math.radians(30)]
+    if not edges:
+        return None
+    if sum(not e.smooth for e in edges) * 2 > len(edges):
+        return True
+    return False if all(e.smooth and all(f.smooth for f in e.link_faces) for e in edges) else None
+
+
+def _even(turn, seg):
+    """The segments are as long as each other: a round line cut coarsely. A box is one only as a square."""
+    box = len(seg) == 4 and all(abs(t - math.pi / 2) < 0.02 for t in turn)
+    return max(seg) < (1.02 if box else EVEN) * max(min(seg), 1e-12)
+
+
+def _closed_bands(g, d):
+    """resample_bands along a closed line: a round one as a whole, else its arcs, each on its own: its
+    flat sides and its sharp corners stay where they are (a D shaft, a slot, a rounded box)."""
+    turn, ratio, seg = _line(g, d)
+    n = len(turn)
+    marks = _marks(g, d, turn)
+    if _even(turn, seg):
+        return [] if marks and min(turn) >= SHARP else [None]
+    if marks is False and max(seg) < EVEN * min(seg):
         return [None]
+    if n == 3:
+        return []
+    prof = [v.co for v in grid_profiles(g, d)[0]]
+    fit = fit_circle(prof)
+    order = sorted(seg)
+    if fit and fit[3] < 0.01 * fit[2] and order[-1] < 4.0 * order[n // 2] and max(turn) < SHARP:
+        return [None]
+    # opened at the end of its longest side, then read like an open line
+    start = (max(range(n), key=lambda a: seg[a]) + 1) % n
+    idx = [(start + k) % n for k in range(n + 1)]
+    t, r = [turn[i] for i in idx], [ratio[i] for i in idx]
+    s = [seg[i] for i in idx[:-1]]
+    t[0] = t[-1] = 0.0
+    r[0] = r[-1] = 99.0
+    runs = _curved(t, r, s, STRAIGHT_TURN, math.radians(60))
+    if not runs:
+        return [] if any(x >= SHARP for x in turn) else [None]
+    if runs[0][1] - runs[0][0] >= n:
+        return [None]
+    # what is between the arcs: a sharp corner or a flat side, else one round line cut unevenly
+    loop = runs + [(runs[0][0] + n, runs[0][1] + n)]
+    for (a0, a1), (b0, b1) in zip(loop, loop[1:]):
+        gap = [turn[(start + k) % n] for k in range(a1, b0 + 1)]
+        side = max([seg[(start + k) % n] for k in range(a1, b0)] or [0.0])
+        arc = [seg[(start + k) % n] for k in list(range(a0, a1)) + list(range(b0, b1))]
+        bend = [turn[(start + k) % n] for k in list(range(a0 + 1, a1)) + list(range(b0 + 1, b1))]
+        l, m = sorted(arc)[len(arc) // 2], sorted(bend)[len(bend) // 2]
+        if max(gap) >= SHARP or side > 4.0 * l or sum(gap) <= 0.6 * m * (1 + side / l):
+            return [((start + lo) % n, (start + lo) % n + hi - lo) for lo, hi in runs]
+    return [None]
+
+
+def _creased(g, d):
+    """The one joint of a profile of two segments is a corner between two surfaces, a wall and its
+    chamfer, not an arc cut in two: unequal segments or a sharp edge, and the grid doesn't roll into
+    the faces beside it."""
+    turn, ratio, _ = _line(g, d)
+    if turn[1] < math.radians(20):
+        return False
+    rail = [e for p, q in zip(*(lambda ps: (ps, ps[1:]))(grid_profiles(g, d))) for e in [edge_between(p[1], q[1])] if e]
+    marked = rail and sum(not e.smooth for e in rail) * 2 > len(rail)
+    return (ratio[1] > 1.25 or bool(marked)) and not rolls_into_sides(g, d)
+
+
+def resample_bands(g, d):
+    """The bands to resample along dimension d: only the arcs when the profile also has straight
+    parts, else the whole profile, [None]. [] when nothing is round that way, only flat sides that
+    meet at corners."""
+    if g.cyclic[d]:
+        return _closed_bands(g, d)
     n = g.n[d]
     runs = curved_runs(g, d)
     if runs and runs != [(0, n - 1)]:
         return runs
+    if n == 3 and _creased(g, d):
+        return []
+    if n > 3 and not runs:
+        turn, _, seg = _line(g, d)
+        if any(t >= SHARP for t in turn) and max(seg) > EVEN * min(seg):
+            return []
     return [None]
+
+
+NOT_ROUND = "Nothing is round in this direction. The flat sides meet at sharp corners, which stay as they are."
